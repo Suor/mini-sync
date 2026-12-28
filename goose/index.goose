@@ -29,6 +29,7 @@ struct Entry {
     state: u8 = ABSENT,
     seen: bool = false,
     dirty: bool = false,
+    hot: bool = false, // уже отправлен без паузы, следующая правка ждёт тишины
 }
 
 // Запись в том виде, в каком она идёт по сети и в журнал.

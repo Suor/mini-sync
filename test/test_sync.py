@@ -19,6 +19,12 @@ def names(node):
     return sorted(node.tree())
 
 
+def while_writing(node, cond):
+    """Ждёт под непрерывную запись в незакрытый файл: пауза при ней не кончается, пока не выйдет её предел в 10 с."""
+    with open(node.dir / "noise", "ab", buffering=0) as f:
+        until(lambda: f.write(b".") and cond(), "без паузы", timeout=5)
+
+
 def test_create_modify_delete(pair):
     a, b = pair.a.dir, pair.b.dir
     pair.start()
@@ -100,14 +106,13 @@ def test_unseen_local_edit_survives(pair):
     a, b = pair.a.dir, pair.b.dir
     write(a / "f", b"base")
     pair.start()
-    write(b / "f", b"mine", 1_700_000_000 * SEC + 5)
-    write(a / "f", b"theirs", 1_700_000_100 * SEC + 5)
-
-    def noisy():
-        # Пока события идут, b откладывает сверку и о своей правке не знает.
-        write(b / "noise", b"")
-        return "изменился здесь" in pair.b.ctl("status")
-    until(noisy)
+    # Пока файл открыт и события идут, b откладывает сверку и о своей правке не знает.
+    with open(b / "f", "wb", buffering=0) as f:
+        f.write(b"mine")
+        os.utime(f.fileno(), ns=(1_700_000_000 * SEC + 5,) * 2)
+        write(a / "f", b"theirs", 1_700_000_100 * SEC + 5)
+        while_writing(pair.b, lambda: "изменился здесь" in pair.b.ctl("status"))
+    (b / "noise").write_bytes(b"")
     pair.sync(lambda: len(names(pair.a)) == 3)
     assert (a / "f").read_bytes() == b"theirs"
     assert sorted(p.read_bytes() for p in a.iterdir() if p.is_file() and p.name != ".stignore") == [b"", b"mine", b"theirs"]
@@ -348,3 +353,36 @@ def test_git_repo(pair):
     pair.sync(lambda: git(b, "rev-parse", "HEAD") == head)
     git(b, "fsck", "--strict")
     assert git(b, "status", "--porcelain", "src") == ""
+
+
+def test_closed_file_goes_without_pause(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "d/known", b"1")
+    write(a / "d/replaced", b"1")
+    write(a / "old", b"5")
+    pair.start()
+    write(a / "d/known", b"22")
+    write(a / "d/new", b"333")
+    write(a / "draft", b"55555")
+    os.rename(a / "draft", a / "d/replaced")
+    size = lambda n: (b / n).exists() and (b / n).stat().st_size
+    while_writing(pair.a, lambda: [size("d/known"), size("d/new"), size("d/replaced")] == [2, 3, 5])
+
+    # Повторная правка ждёт тишины, иначе частая перезапись забила бы канал; новое имя — удаления старого.
+    write(a / "d/known", b"4444")
+    os.rename(a / "old", a / "d/renamed")
+    write(a / "d/other", b"")
+    while_writing(pair.a, lambda: (b / "d/other").exists())
+    assert ((b / "d/known").read_bytes(), (b / "old").exists(), (b / "d/renamed").exists()) == (b"22", True, False)
+    pair.sync(lambda: (b / "d/known").read_bytes() == b"4444" and (b / "d/renamed").exists())
+
+
+def test_git_dir_keeps_the_pause(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "r/.git/refs/main", b"old")
+    pair.start()
+    write(a / "r/.git/refs/main", b"new")
+    write(a / "r/code", b"")
+    while_writing(pair.a, lambda: (b / "r/code").exists())
+    assert (b / "r/.git/refs/main").read_bytes() == b"old"
+    pair.sync(lambda: (b / "r/.git/refs/main").read_bytes() == b"new")

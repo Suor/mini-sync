@@ -24,8 +24,9 @@ const BATCH: usize = 512;
 const SYNCFS_FROM: usize = 32;
 const SETTLE: Duration = Duration::from_secs(1);
 const SETTLE_MAX: Duration = Duration::from_secs(10);
-/// Очередь inotify читается не чаще: ядро склеивает повторы, пока её не читают.
+/// Очередь inotify читается не чаще: ядро склеивает повторы, пока её не читают. После затишья шаг растёт от малого.
 const EVENTS_EVERY: Duration = Duration::from_millis(250);
+const EVENTS_FIRST: Duration = Duration::from_millis(10);
 const RECONNECT: Duration = Duration::from_secs(15);
 const TICK: Duration = Duration::from_secs(60);
 const RESCAN: Duration = Duration::from_secs(3600);
@@ -157,6 +158,8 @@ pub struct Daemon {
     wds: Vec<u32>,
     watch_err: Option<String>,
     dirty: Vec<u32>,
+    /// Файлы, дописанные до конца: уходят без паузы.
+    quick: Vec<u32>,
     first_event: Option<Instant>,
     last_event: Instant,
     rescan: bool,
@@ -226,6 +229,7 @@ impl Daemon {
             wds: vec![],
             watch_err: None,
             dirty: vec![],
+            quick: vec![],
             first_event: None,
             last_event: Instant::now(),
             rescan: false,
@@ -563,6 +567,21 @@ impl Daemon {
         }
     }
 
+    fn hurry(&mut self, id: u32) {
+        // Ссылка git не должна обогнать объекты, на которые указывает.
+        let mut up = id;
+        while self.ix.e[up as usize].parent != up {
+            up = self.ix.e[up as usize].parent;
+            if self.ix.name(up).ends_with(b".git") {
+                return;
+            }
+        }
+        self.mark(id);
+        if !std::mem::replace(&mut self.ix.e[id as usize].hot, true) {
+            self.quick.push(id);
+        }
+    }
+
     fn read_events(&mut self) {
         let mut buf = vec![0u8; 64 << 10];
         loop {
@@ -603,12 +622,17 @@ impl Daemon {
         let known = self.ix.find(id, name);
         let left = mask & (libc::IN_DELETE | libc::IN_MOVED_FROM) != 0;
         let is_dir = mask & libc::IN_ISDIR != 0;
+        let closed = !is_dir && mask & libc::IN_CLOSE_WRITE != 0;
         if let Some(c) = known {
             if is_dir && mask & libc::IN_MOVED_FROM != 0 {
                 self.unwatch(c);
             }
             if !is_dir && self.ix.e[c as usize].state == LIVE {
-                return self.mark(c);
+                self.mark(c);
+                if closed || mask & libc::IN_MOVED_TO != 0 {
+                    self.hurry(c);
+                }
+                return;
             }
         } else if left {
             return;
@@ -622,14 +646,34 @@ impl Daemon {
         let k = rules.first_deep(&path);
         if !rules.ignored(k) || is_dir && rules.can_reenter(&path, k) {
             self.mark(id);
+            // Новое имя ждёт удаления старого: вместе с ним получатель возьмёт содержимое у себя.
+            if closed && !(self.ix.e[id as usize].parent == id && is_internal(name)) {
+                let c = self.ix.intern(id, name);
+                self.hurry(c);
+            }
         }
+    }
+
+    fn alive_folders(&mut self) -> Vec<bool> {
+        (0..self.folders.len()).map(|f| self.folders[f].err.is_none() && self.alive(f)).collect()
+    }
+
+    fn flush_quick(&mut self) {
+        let ok = self.alive_folders();
+        for id in std::mem::take(&mut self.quick) {
+            if ok[self.ix.root(id) as usize] && self.scan_one(id).is_err() {
+                self.mark(self.ix.e[id as usize].parent);
+            }
+        }
+        self.dir_cache = None;
+        self.save();
     }
 
     fn flush_dirty(&mut self) {
         self.first_event = None;
-        let ok: Vec<bool> = (0..self.folders.len()).map(|f| self.folders[f].err.is_none() && self.alive(f)).collect();
+        let ok = self.alive_folders();
         for id in std::mem::take(&mut self.dirty) {
-            self.ix.e[id as usize].dirty = false;
+            (self.ix.e[id as usize].dirty, self.ix.e[id as usize].hot) = (false, false);
             let f = self.ix.root(id) as usize;
             if !ok[f] {
                 continue;
@@ -1551,6 +1595,7 @@ impl Daemon {
         self.scan_all();
         let now = Instant::now();
         let (mut tick, mut rescan, mut cleanup, mut dial, mut events) = (now + TICK, now + RESCAN, now, now, now);
+        let mut pace = EVENTS_FIRST;
         loop {
             let now = Instant::now();
             if now >= tick {
@@ -1567,6 +1612,9 @@ impl Daemon {
             if now >= cleanup {
                 cleanup = now + CLEANUP;
                 clean_versions(&self.cfg.versions);
+            }
+            if !self.quick.is_empty() {
+                self.flush_quick();
             }
             let flush = self.first_event.map(|first| (self.last_event + SETTLE).min(first + SETTLE_MAX));
             if flush.is_some_and(|t| now >= t) {
@@ -1620,7 +1668,9 @@ impl Daemon {
 
             if fds[0].revents != 0 {
                 self.read_events();
-                events = Instant::now() + EVENTS_EVERY;
+                let now = Instant::now();
+                pace = if now > events + EVENTS_EVERY { EVENTS_FIRST } else { (pace * 2).min(EVENTS_EVERY) };
+                events = now + pace;
             }
             if fds[1].revents != 0 && let Ok((s, _)) = control.accept() {
                 let _ = self.control(s);

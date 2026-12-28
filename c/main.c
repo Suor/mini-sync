@@ -9,8 +9,9 @@
 
 #define SETTLE 1000
 #define SETTLE_MAX 10000
-// Очередь inotify читается не чаще: ядро склеивает повторы, пока её не читают.
+// Очередь inotify читается не чаще: ядро склеивает повторы, пока её не читают. После затишья шаг растёт от малого.
 #define EVENTS_EVERY 250
+#define EVENTS_FIRST 10
 #define RECONNECT 15000
 #define TICK 60000
 #define RESCAN 3600000
@@ -261,7 +262,7 @@ static _Noreturn void run(int ctl) {
     }
     reload_rules();
     scan_all();
-    i64 now = mono_ms(), tick = now + TICK, next_scan = now + RESCAN, cleanup = now, next_dial = now, next_events = now;
+    i64 now = mono_ms(), tick = now + TICK, next_scan = now + RESCAN, cleanup = now, next_dial = now, next_events = now, pace = EVENTS_FIRST;
     for (;;) {
         now = mono_ms();
         if (now >= tick) {
@@ -277,6 +278,7 @@ static _Noreturn void run(int ctl) {
             cleanup = now + CLEANUP;
             clean_versions(cfg.versions);
         }
+        if (nquick) flush_quick();
         if (first_event >= 0 && now >= min(last_event + SETTLE, first_event + SETTLE_MAX)) {
             flush_dirty();
             retry_failed();
@@ -311,7 +313,9 @@ static _Noreturn void run(int ctl) {
 
         if (fds[0].revents) {
             read_events();
-            next_events = mono_ms() + EVENTS_EVERY;
+            i64 t = mono_ms();
+            pace = t > next_events + EVENTS_EVERY ? EVENTS_FIRST : min(pace * 2, EVENTS_EVERY);
+            next_events = t + pace;
         }
         if (fds[1].revents) {
             int fd = accept4(ctl, 0, 0, SOCK_CLOEXEC);

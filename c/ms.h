@@ -107,6 +107,7 @@ typedef struct {
     u16 mode;
     u8 name_len, kind, state;
     bool seen, dirty;
+    bool hot; // уже отправлен без паузы, следующая правка ждёт тишины
 } Entry;
 // Запись в том виде, в каком она идёт по сети и в журнал.
 typedef struct { u16 folder; u8 state; Meta m; u32 ver[2]; u64 seq; const char *path, *target; u16 path_len, target_len; } Rec;
@@ -143,7 +144,7 @@ extern Config cfg;
 extern Folder *folders;
 extern u32 nfolders;
 extern int me, ino, watch_err;
-extern u32 *wds, nwds, ndirty;
+extern u32 *wds, nwds, ndirty, nquick;
 extern i64 first_event, last_event;
 extern bool rescan, greeted;
 extern u32 *changed; // записи, изменённые после первого прохода; шлются по порядку
@@ -155,6 +156,7 @@ void bump(u32 id);
 void announce(u32 id);
 void mark_dirty(u32 id);
 void read_events(void);
+void flush_quick(void);
 void flush_dirty(void);
 bool reload_rules(void);
 void scan_all(void);

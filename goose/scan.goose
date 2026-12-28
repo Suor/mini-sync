@@ -40,6 +40,7 @@ var ino: i32 = -1;
 var wds: u32[>..];
 var watch_err = 0;
 var dirty: u32[>..];
+var quick: u32[>..]; // файлы, дописанные до конца: уходят без паузы
 var first_event = -1;
 var last_event = 0;
 var rescan = false;
@@ -363,6 +364,20 @@ fn mark_dirty(id: u32) {
     dirty.push(id);
 }
 
+fn hurry(id: u32) {
+    // Ссылка git не должна обогнать объекты, на которые указывает.
+    var up = id;
+    while ents[up].parent != up {
+        up = ents[up].parent;
+        if ends_with(name_of(up), ".git") { return; }
+    }
+    mark_dirty(id);
+    let e .= ents[id];
+    if e.hot { return; }
+    e.hot = true;
+    quick.push(id);
+}
+
 fn read_events() {
     loop {
         let n = ms_read(ino, events);
@@ -400,10 +415,12 @@ fn on_event(wd: u32, mask: u32, name: const u8[:]) {
     if name.len == 0 || is_temp(name) { return; }
     let known = find_child(id, name);
     let is_dir = mask & IN_ISDIR != 0;
+    let closed = !is_dir && mask & IN_CLOSE_WRITE != 0;
     if known != NIL {
         if is_dir && mask & IN_MOVED_FROM != 0 { unwatch(known); }
         if !is_dir && ents[known].state == LIVE {
             mark_dirty(known);
+            if closed || mask & IN_MOVED_TO != 0 { hurry(known); }
             return;
         }
     } else if mask & (IN_DELETE | IN_MOVED_FROM) != 0 {
@@ -414,7 +431,10 @@ fn on_event(wd: u32, mask: u32, name: const u8[:]) {
     enter_path(path.len, name);
     let r .= folders[root_of(id)].rules;
     let k = r.first_deep(path);
-    if !r.ignored(k) || is_dir && r.can_reenter(path, k) { mark_dirty(id); }
+    if r.ignored(k) && !(is_dir && r.can_reenter(path, k)) { return; }
+    mark_dirty(id);
+    // Новое имя ждёт удаления старого: вместе с ним получатель возьмёт содержимое у себя.
+    if closed && !(ents[id].parent == id && is_internal(name)) { hurry(intern(id, name)); }
 }
 
 fn scan_one(id: u32) -> bool {
@@ -433,15 +453,32 @@ fn scan_one(id: u32) -> bool {
     return true;
 }
 
-fn flush_dirty() {
-    first_event = -1;
+fn alive_folders() -> bool[>..] {
     var ok: bool[>..] = [];
     for &d, f in folders { ok.push(!d.stopped && alive(f)); }
+    return ok;
+}
+
+fn flush_quick() {
+    let ok = alive_folders();
+    let list: u32[] = copy(quick);
+    quick.clear();
+    for id in list {
+        if ok[root_of(id)] && !scan_one(id) { mark_dirty(ents[id].parent); }
+    }
+    drop_dir();
+    save();
+}
+
+fn flush_dirty() {
+    first_event = -1;
+    let ok = alive_folders();
     let list: u32[] = copy(dirty);
     dirty.clear();
     for id in list {
         let e .= ents[id];
         e.dirty = false;
+        e.hot = false;
         let f: i64 = root_of(id);
         if !ok[f] { continue; }
         if e.kind != DIR {

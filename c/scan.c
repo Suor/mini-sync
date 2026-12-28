@@ -10,6 +10,8 @@ int me, ino, watch_err;
 u32 *wds, nwds;
 static u32 *dirty, *spare; // пока разбирается один список, новое копится в другом
 u32 ndirty;
+static u32 *quick; // файлы, дописанные до конца: уходят без паузы
+u32 nquick;
 i64 first_event = -1, last_event;
 bool rescan, greeted;
 static bool starting = true;
@@ -27,6 +29,7 @@ void init_scan(void) {
     wds = reserve(1ull << 32);
     dirty = reserve(1ull << 32);
     spare = reserve(1ull << 32);
+    quick = reserve(1ull << 32);
     changed = reserve(1ull << 34);
     subs = reserve(1ull << 32);
 }
@@ -312,6 +315,19 @@ void mark_dirty(u32 id) {
     dirty[ndirty++] = id;
 }
 
+static void hurry(u32 id) {
+    // Ссылка git не должна обогнать объекты, на которые указывает.
+    for (u32 up = id; !is_root(up);) {
+        up = ents[up].parent;
+        size_t len = ents[up].name_len;
+        if (len >= 4 && !memcmp(name_of(up) + len - 4, ".git", 4)) return;
+    }
+    mark_dirty(id);
+    if (ents[id].hot) return;
+    ents[id].hot = true;
+    quick[nquick++] = id;
+}
+
 static void on_event(const struct inotify_event *ev) {
     if (ev->mask & IN_Q_OVERFLOW) {
         rescan = true;
@@ -334,10 +350,12 @@ static void on_event(const struct inotify_event *ev) {
     if (!len || is_temp(ev->name, len)) return;
     u32 known = find_child(id, ev->name, len);
     bool is_dir = ev->mask & IN_ISDIR;
+    bool closed = !is_dir && ev->mask & IN_CLOSE_WRITE;
     if (known != NIL) {
         if (is_dir && ev->mask & IN_MOVED_FROM) unwatch(known);
         if (!is_dir && ents[known].state == LIVE) {
             mark_dirty(known);
+            if (closed || ev->mask & IN_MOVED_TO) hurry(known);
             return;
         }
     } else if (ev->mask & (IN_DELETE | IN_MOVED_FROM)) {
@@ -347,7 +365,10 @@ static void on_event(const struct inotify_event *ev) {
     if (!plen) return;
     Rules r = folders[root_of(id)].rules;
     u32 k = first_deep(r, path, plen);
-    if (!ignored(r, k) || is_dir && can_reenter(r, path, plen, k)) mark_dirty(id);
+    if (ignored(r, k) && !(is_dir && can_reenter(r, path, plen, k))) return;
+    mark_dirty(id);
+    // Новое имя ждёт удаления старого: вместе с ним получатель возьмёт содержимое у себя.
+    if (closed && !(is_root(id) && is_internal(ev->name, len))) hurry(intern(id, ev->name, len));
 }
 
 void read_events(void) {
@@ -373,10 +394,26 @@ static bool scan_one(u32 id) {
     return true;
 }
 
+static void alive_folders(bool *ok) {
+    for (u32 f = 0; f < nfolders; f++) ok[f] = !folders[f].stopped && alive(&folders[f]);
+}
+
+void flush_quick(void) {
+    bool ok[nfolders];
+    alive_folders(ok);
+    u32 n = nquick;
+    nquick = 0; // scan_one сюда ничего не добавляет
+    for (u32 i = 0; i < n; i++)
+        if (ok[root_of(quick[i])] && !scan_one(quick[i])) mark_dirty(ents[quick[i]].parent);
+    release(quick, n * sizeof *quick);
+    drop_dir();
+    save();
+}
+
 void flush_dirty(void) {
     first_event = -1;
     bool ok[nfolders];
-    for (u32 f = 0; f < nfolders; f++) ok[f] = !folders[f].stopped && alive(&folders[f]);
+    alive_folders(ok);
     u32 *list = dirty, n = ndirty;
     dirty = spare;
     spare = list;
@@ -384,7 +421,7 @@ void flush_dirty(void) {
     for (u32 i = 0; i < n; i++) {
         u32 id = list[i], root = root_of(id);
         Entry *e = &ents[id];
-        e->dirty = false;
+        e->dirty = e->hot = false;
         if (!ok[root]) continue;
         if (e->kind != K_DIR) {
             if (!scan_one(id)) mark_dirty(e->parent);

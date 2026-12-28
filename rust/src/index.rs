@@ -36,6 +36,8 @@ pub struct Entry {
     pub state: u8,
     pub seen: bool,
     pub dirty: bool,
+    /// Уже отправлен без паузы, следующая правка ждёт тишины.
+    pub hot: bool,
 }
 
 /// Запись в том виде, в каком она идёт по сети и в журнал.
@@ -152,6 +154,7 @@ impl Index {
             state: ABSENT,
             seen: false,
             dirty: false,
+            hot: false,
         });
     }
 
