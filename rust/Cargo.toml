@@ -1,0 +1,13 @@
+[package]
+name = "mini-sync"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libc = "0.2"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

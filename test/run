@@ -1,0 +1,5 @@
+#!/bin/sh
+# Каждый тест — отдельный процесс: они в основном ждут, поэтому идут пачкой. Аргументы — для отбора pytest.
+cd "$(dirname "$0")" || exit
+pytest -q --collect-only "$@" | grep :: |
+    nice -n 10 xargs -P 10 -I{} sh -c 'out=$(pytest -q -p no:cacheprovider "$1" 2>&1) || { echo "$out"; exit 1; }' _ {} && echo "все прошли"

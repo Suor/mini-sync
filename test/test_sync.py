@@ -1,0 +1,350 @@
+import os
+import shutil
+import signal
+import subprocess
+
+from conftest import until
+
+SEC = 1_000_000_000
+
+
+def write(path, data, mtime=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    if mtime:
+        os.utime(path, ns=(mtime, mtime))
+
+
+def names(node):
+    return sorted(node.tree())
+
+
+def test_create_modify_delete(pair):
+    a, b = pair.a.dir, pair.b.dir
+    pair.start()
+    write(a / "x/y/f.txt", b"one", 1_700_000_000_123_456_789)
+    os.chmod(a / "x/y/f.txt", 0o750)
+    os.symlink("y/f.txt", a / "x/link")
+    write(b / "empty", b"")
+    pair.sync(lambda: (b / "x/link").is_symlink() and (a / "empty").exists())
+    assert (b / "x/y/f.txt").read_bytes() == b"one"
+
+    write(b / "x/y/f.txt", b"two")
+    os.remove(b / "x/link")
+    pair.sync(lambda: not (a / "x/link").is_symlink())
+    assert (a / "x/y/f.txt").read_bytes() == b"two"
+    assert pair.a.archived() == [b"one"]
+
+    shutil.rmtree(a / "x")
+    pair.sync(lambda: not (b / "x").exists())
+    assert names(pair.b) == ["empty"]
+
+
+def test_recreated_dir_is_watched(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "ui/old", b"1")
+    pair.start()
+    for i in range(3):
+        shutil.rmtree(a / "ui")
+        (a / "ui").mkdir()
+        write(a / "ui/sub/new", b"%d" % i)
+        pair.sync(lambda: (b / "ui/sub/new").exists() and (b / "ui/sub/new").read_bytes() == b"%d" % i)
+        # Каталог уже сверен, дальше помогает только наблюдение.
+        write(a / f"ui/sub/later{i}", b"x")
+        pair.sync(lambda: (b / f"ui/sub/later{i}").exists())
+
+
+def test_renamed_dir_is_watched(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "d/sub/f", b"1" * 300_000)
+    pair.start()
+    os.rename(a / "d", a / "e")
+    (a / "d").mkdir()
+    pair.sync(lambda: (b / "e/sub/f").exists() and (b / "d").exists())
+    write(a / "e/sub/g", b"2")
+    write(a / "d/h", b"3")
+    pair.sync(lambda: (b / "e/sub/g").exists() and (b / "d/h").exists())
+    assert names(pair.b) == ["d", "d/h", "e", "e/sub", "e/sub/f", "e/sub/g"]
+
+
+def test_offline_changes(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "gone", b"1")
+    write(a / "kept", b"1")
+    pair.start()
+    pair.stop()
+    os.remove(a / "gone")
+    write(b / "kept", b"22")
+    write(b / "new", b"3")
+    pair.start()
+    assert names(pair.a) == ["kept", "new"]
+    assert (a / "kept").read_bytes() == b"22"
+
+
+def test_conflict_newer_wins(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "f.txt", b"base")
+    pair.start()
+    pair.stop()
+    write(a / "f.txt", b"older", 1_700_000_000 * SEC + 5)
+    write(b / "f.txt", b"newer!", 1_700_000_100 * SEC + 5)
+    pair.start()
+    pair.sync(lambda: len(names(pair.b)) == 2)
+    assert (a / "f.txt").read_bytes() == b"newer!"
+    copy = [n for n in names(pair.a) if n != "f.txt"]
+    assert [(a / n).read_bytes() for n in copy] == [b"older"]
+    assert [n.startswith("f.sync-conflict-") and n.endswith("-aaa.txt") for n in copy] == [True]
+
+
+def test_unseen_local_edit_survives(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "f", b"base")
+    pair.start()
+    write(b / "f", b"mine", 1_700_000_000 * SEC + 5)
+    write(a / "f", b"theirs", 1_700_000_100 * SEC + 5)
+
+    def noisy():
+        # Пока события идут, b откладывает сверку и о своей правке не знает.
+        write(b / "noise", b"")
+        return "изменился здесь" in pair.b.ctl("status")
+    until(noisy)
+    pair.sync(lambda: len(names(pair.a)) == 3)
+    assert (a / "f").read_bytes() == b"theirs"
+    assert sorted(p.read_bytes() for p in a.iterdir() if p.is_file() and p.name != ".stignore") == [b"", b"mine", b"theirs"]
+
+
+def test_same_edit_is_not_conflict(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "f", b"base")
+    pair.start()
+    pair.stop()
+    write(a / "f", b"same", 1_700_000_000 * SEC + 5)
+    write(b / "f", b"same", 1_700_000_100 * SEC + 5)
+    pair.start()
+    assert names(pair.a) == ["f"]
+    assert (a / "f").stat().st_mtime_ns == 1_700_000_100 * SEC + 5
+
+
+def test_edit_beats_delete(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "d/f", b"base")
+    pair.start()
+    pair.stop()
+    shutil.rmtree(a / "d")
+    write(b / "d/f", b"edited")
+    pair.start()
+    assert names(pair.a) == ["d", "d/f"]
+    assert (a / "d/f").read_bytes() == b"edited"
+
+
+def test_first_sync_of_equal_trees(pair):
+    for n in (pair.a, pair.b):
+        write(n.dir / "same", b"1", 1_700_000_000 * SEC + 7)
+        write(n.dir / "whole", b"2", 1_700_000_000 * SEC)
+    # Те же размер и целая секунда, но другое содержимое.
+    write(pair.a.dir / "tar", b"3", 1_700_000_000 * SEC)
+    write(pair.b.dir / "tar", b"4", 1_700_000_000 * SEC)
+    pair.start()
+    pair.sync(lambda: len(names(pair.a)) == 4)
+    assert sorted(p.read_bytes() for p in pair.a.dir.iterdir() if p.is_file() and p.name.startswith("tar")) == [b"3", b"4"]
+
+
+def test_delta(pair):
+    a, b = pair.a.dir, pair.b.dir
+    data = bytearray(os.urandom(3_000_000))
+    write(a / "big", bytes(data))
+    pair.start()
+    data[1_500_000:1_500_010] = b"0123456789"
+    write(a / "big", bytes(data))
+    pair.sync()
+    write(b / "big", bytes(data[:2_000_000]))
+    pair.sync()
+    write(a / "big", bytes(data[:262_144]))
+    pair.sync()
+    write(a / "big", bytes(data) + b"tail")
+    pair.sync()
+    assert (b / "big").read_bytes() == bytes(data) + b"tail"
+    assert len(pair.a.archived()) + len(pair.b.archived()) == 4
+
+
+def test_rules(pair):
+    a, b = pair.a.dir, pair.b.dir
+    for n in (pair.a, pair.b):
+        (n.dir / ".stignore").write_text("#include .shared\n/logs/**/*.log\n!/deep/keep/this\n/deep/keep/*\n/[!adls]*\n")
+        (n.dir / ".shared").write_text("// общее\n/.shared\ntmp\n*.pyc\n")
+    for p in ("a/tmp/x", "a/b.pyc", "a/ok", "logs/1.log", "logs/x/2.log", "deep/keep/this/f", "deep/keep/that", "zzz"):
+        write(a / p, b"1")
+    pair.a.start(), pair.b.start()
+    until(lambda: all(n.settled() for n in (pair.a, pair.b) * 2))
+    want = ["a", "a/ok", "deep", "deep/keep", "deep/keep/this", "deep/keep/this/f", "logs", "logs/1.log", "logs/x"]
+    assert [n for n in names(pair.b) if n != ".shared"] == want
+    assert sorted(l.rstrip("/") for l in pair.a.ctl("list", "work").splitlines()) == want
+
+
+def test_deleted_dir_with_ignored_leftovers(pair):
+    a, b = pair.a.dir, pair.b.dir
+    for n in (pair.a, pair.b):
+        (n.dir / ".stignore").write_text("*.pyc\n")
+    write(a / "d/sub/f", b"1")
+    pair.start()
+    write(b / "d/sub/x.pyc", b"1")
+    shutil.rmtree(a / "d")
+    until(lambda: not (b / "d/sub/f").exists() and pair.b.settled())
+    pair.b.ctl("rescan")
+    until(lambda: pair.a.settled() and pair.b.settled())
+    assert names(pair.a) == []
+    assert names(pair.b) == ["d", "d/sub", "d/sub/x.pyc"]
+    write(b / "d/sub/g", b"2")
+    until(lambda: (a / "d/sub/g").exists() and pair.a.settled())
+    assert names(pair.a) == ["d", "d/sub", "d/sub/g"]
+
+
+def test_file_and_dir_swap(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "x", b"file")
+    write(a / "y/deep/f", b"1")
+    pair.start()
+    os.remove(a / "x")
+    write(a / "x/in", b"2")
+    shutil.rmtree(a / "y")
+    write(a / "y", b"file")
+    pair.sync(lambda: (b / "x").is_dir() and (b / "y").is_file())
+    assert names(pair.b) == ["x", "x/in", "y"]
+
+
+def test_no_marker_stops_folder(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "f", b"1")
+    pair.start()
+    os.rename(a, pair.a.home / "away")
+    a.mkdir()
+    pair.a.ctl("rescan")
+    until(lambda: "stopped" in pair.a.ctl("status"))
+    until(lambda: pair.b.settled())
+    assert names(pair.b) == ["f"]
+
+
+def test_no_rules_stops_folder(pair):
+    write(pair.a.dir / "secret", b"1")
+    os.remove(pair.a.dir / ".stignore")
+    pair.a.start(), pair.b.start()
+    until(lambda: pair.a.settled() and pair.b.settled())
+    assert [l.split()[1] for l in pair.a.ctl("status").splitlines() if l.startswith("work")] == ["stopped"]
+    assert names(pair.b) == []
+
+
+def test_failed_write_is_retried(pair):
+    a, b = pair.a.dir, pair.b.dir
+    data = {f"d/{i}": os.urandom(1_000_000) for i in range(60)}
+    for name, body in data.items():
+        write(a / name, body)
+    os.chmod(a / "d", 0o555)
+    pair.a.start(), pair.b.start()
+
+    def noisy():
+        # Каждая сверка повторяет сорвавшиеся запросы.
+        write(b / "noise", b"")
+        return "errors=60" in pair.b.ctl("status")
+    until(noisy)
+    os.chmod(a / "d", 0o755)
+    pair.sync(lambda: len(names(pair.b)) == 62)
+    assert {n: (b / n).read_bytes() for n in data} == data
+
+
+def test_symlink_conflict_keeps_both(pair):
+    a, b = pair.a.dir, pair.b.dir
+    os.symlink("base", a / "l")
+    pair.start()
+    pair.stop()
+    for d, to in ((a, "one"), (b, "two")):
+        os.remove(d / "l")
+        os.symlink(to, d / "l")
+    pair.start()
+    pair.sync(lambda: len(names(pair.a)) == 2)
+    assert sorted(pair.a.tree().values()) == ["->one", "->two"]
+
+
+def test_file_stays_if_its_copy_cannot_be_kept(pair):
+    a, b = pair.a.dir, pair.b.dir
+    # С добавкой к имени не влезают ни в архив, ни в копию-конфликт.
+    edited, deleted = "e" * 250, "d" * 250
+    write(a / edited, b"base")
+    write(a / deleted, b"base")
+    pair.start()
+    pair.stop()
+    write(b / edited, b"older edit", 1000)
+    write(a / edited, b"newer edit", 2000)
+    os.remove(a / deleted)
+    pair.a.start(), pair.b.start()
+    until(lambda: "errors=2" in pair.b.ctl("status"))
+    assert {n: v[2] for n, v in pair.b.tree().items()} == {edited: b"older edit", deleted: b"base"}
+
+
+def test_killed_mid_transfer(pair):
+    a, b = pair.a.dir, pair.b.dir
+    pair.start()
+    for i in range(300):
+        write(a / f"d{i % 7}/f{i}", os.urandom(200_000))
+    until(lambda: any(b.glob("d*/f*")))
+    pair.b.stop(signal.SIGKILL)
+    write(b / "d0/mine", b"1")
+    with open(pair.b.home / "state/journal", "ab") as f:
+        f.write(b"\x30\0\0\0torn")
+    pair.b.start()
+    pair.sync(lambda: len(names(pair.b)) == 308)
+    assert [n for n in names(pair.b) if "mini-sync" in n or "conflict" in n] == []
+
+
+def test_lost_state(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "x/f", b"1")
+    write(a / "g", b"1")
+    pair.start()
+    pair.stop()
+    shutil.rmtree(pair.b.home / "state")
+    write(a / "x/f", b"22")
+    pair.start()
+    assert names(pair.a) == ["g", "x", "x/f", *[n for n in names(pair.a) if "conflict" in n]]
+    assert (b / "x/f").read_bytes() == b"22"
+
+
+def test_live_both_ways(pair):
+    a, b = pair.a.dir, pair.b.dir
+    pair.start()
+    for i in range(200):
+        write((a, b)[i % 2] / f"d{i % 5}/{i}", b"%d" % i)
+        if i % 10 == 9:
+            os.remove((a, b)[i % 2] / f"d{i % 5}/{i}")
+    pair.sync(lambda: len(names(pair.a)) == 185)
+
+
+def test_index_bigger_than_buffer(pair):
+    pair.a.start()
+    for i in range(6000):
+        write(pair.a.dir / f"d{i % 50}/{i:0200}", b"")
+    pair.a.stop()
+    pair.a.start()
+    pair.b.start()
+    # Только по диску: запрос status разбудил бы застрявшего отправителя.
+    until(lambda: sum(1 for _ in pair.b.dir.glob("d*/0*")) == 6000, "все файлы")
+    pair.sync()
+
+
+def test_git_repo(pair):
+    a, b = pair.a.dir, pair.b.dir
+    git = lambda d, *args: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=d,
+                                          check=True, capture_output=True, text=True).stdout
+    git(a, "init", "-q")
+    for i in range(20):
+        write(a / f"src/{i}.txt", b"%d" % i)
+    git(a, "add", "src")
+    git(a, "commit", "-qm", "one")
+    pair.start()
+    git(a, "checkout", "-qb", "side")
+    write(a / "src/1.txt", b"side")
+    git(a, "commit", "-qam", "two")
+    git(a, "gc", "-q")
+    head = git(a, "rev-parse", "HEAD")
+    pair.sync(lambda: git(b, "rev-parse", "HEAD") == head)
+    git(b, "fsck", "--strict")
+    assert git(b, "status", "--porcelain", "src") == ""

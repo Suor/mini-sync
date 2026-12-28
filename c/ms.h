@@ -1,0 +1,216 @@
+#pragma once
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t i64;
+
+#define SECOND 1000000000LL
+#define NIL 0xffffffffu
+#define PATH 4096
+#define min(a, b) ({ __auto_type a_ = (a); __auto_type b_ = (b); a_ < b_ ? a_ : b_; })
+#define max(a, b) ({ __auto_type a_ = (a); __auto_type b_ = (b); a_ > b_ ? a_ : b_; })
+// Ошибка вызова становится отрицательным errno.
+#define R(x) ({ i64 r_ = (x); r_ < 0 ? -(i64)errno : r_; })
+
+// Свои причины идут за пределами errno.
+enum { E_CHANGED = -1001, E_STOPPED = -1002, E_PEER = -1003, E_WAIT = -1004, E_NAME = -1005, E_TORN = -1006, E_CLOSED = -1007, E_WRONG = -1008 };
+
+// ---- sys.c ----
+
+enum { K_FILE = 1, K_DIR, K_LINK, K_OTHER };
+typedef struct { u64 size; i64 mtime; u16 mode; u8 kind; } Meta;
+
+// Растущий массив: адреса зарезервированы сразу, поэтому указатели внутрь не портятся, а память занимает только записанное.
+typedef struct { u8 *p; size_t len; } Buf;
+
+void *reserve(size_t size);
+void release(void *p, size_t used);
+void clear(Buf *b);
+void free_buf(Buf *b);
+void put(Buf *b, const void *p, size_t n);
+void print(Buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+bool read_file(const char *path, Buf *out);
+_Noreturn void die(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+u64 xxh64(const void *p, size_t n, u64 seed);
+i64 now_ns(void);
+i64 mono_ms(void);
+const char *reason(i64 e);
+
+bool same_meta(Meta a, Meta b);
+int open_under(const char *root, const char *rel);
+int stat_at(int dir, const char *name, Meta *m);
+int stat_fd(int fd, Meta *m);
+int set_meta(int fd, Meta m);
+int set_mtime(int dir, const char *name, i64 t);
+i64 pread_all(int fd, void *p, size_t n, i64 off);
+int pwrite_all(int fd, const void *p, size_t n, i64 off);
+int write_all(int fd, const void *p, size_t n);
+int copy_data(int src, int dst, i64 n);
+void make_parents(const char *path);
+
+typedef struct { const u8 *p, *end; bool bad; } Cur;
+static inline size_t left(Cur *c) { return c->end - c->p; }
+static inline const u8 *get(Cur *c, size_t n) {
+    if (n > left(c)) c->bad = true, c->p = c->end, n = 0;
+    c->p += n;
+    return c->p - n;
+}
+#define GET(name, T) static inline T name(Cur *c) { T v = 0; const u8 *p = get(c, sizeof v); if (!c->bad) memcpy(&v, p, sizeof v); return v; }
+GET(get8, u8) GET(get16, u16) GET(get32, u32) GET(get64, u64)
+#define PUT(name, T) static inline void name(Buf *b, T v) { put(b, &v, sizeof v); }
+PUT(put8, u8) PUT(put16, u16) PUT(put32, u32) PUT(put64, u64)
+static inline void put_text(Buf *b, const char *s, size_t n) { put16(b, n); put(b, s, n); }
+
+// ---- rules.c ----
+
+typedef struct { u32 lo, n; } Rules;
+extern Buf rule_src;
+void drop_rules(void);
+bool load_rules(const char *root, Rules *r, char *err, size_t size);
+bool ignored(Rules r, u32 first);
+u32 first_rule(Rules r, const char *path, size_t len, u32 above);
+u32 first_deep(Rules r, const char *path, size_t len);
+bool can_reenter(Rules r, const char *path, size_t len, u32 first);
+
+// ---- index.c ----
+
+enum {
+    ABSENT, // имя встретилось, но в индексе его нет
+    LIVE,
+    DEAD,   // удалён; хранит версию удаления
+    HIDDEN, // закрыт правилами на этой машине: не отправляется и не принимается
+};
+typedef struct {
+    // У симлинка size и mtime — длина и место цели в names; у удалённого mtime — время удаления.
+    u64 size;
+    i64 mtime;
+    u64 seq; // 0 — пир уже знает эту версию
+    u32 ver[2];
+    u32 parent, next, child, name;
+    int wd;
+    u32 need; // номер в needs плюс один
+    u16 mode;
+    u8 name_len, kind, state;
+    bool seen, dirty;
+} Entry;
+// Запись в том виде, в каком она идёт по сети и в журнал.
+typedef struct { u16 folder; u8 state; Meta m; u32 ver[2]; u64 seq; const char *path, *target; u16 path_len, target_len; } Rec;
+
+extern Entry *ents;
+extern u32 nents;
+extern u64 last_seq, epoch, peer_epoch, peer_seq;
+void add_root(void);
+static inline bool is_root(u32 id) { return ents[id].parent == id; }
+const char *name_of(u32 id);
+bool same_target(u32 id, const char *target, size_t len);
+u32 find_child(u32 parent, const char *name, size_t len);
+u32 intern(u32 parent, const char *name, size_t len);
+u32 intern_path(u32 root, const char *path, size_t len);
+u32 root_of(u32 id);
+size_t path_of(u32 id, char *out);
+void set_entry(u32 id, u8 state, Meta m, const char *target, size_t len);
+Meta meta_of(u32 id);
+void encode(Buf *out, u32 id);
+Rec get_rec(Cur *c);
+void open_journal(const char *path);
+void log_entry(u32 id);
+void set_seen(u64 of, u64 seq);
+bool set_rules_hash(u64 h);
+void save(void);
+void compact(u64 acked);
+bool bloated(void);
+
+// ---- scan.c ----
+
+typedef struct { char *name, *root; Rules rules; u64 hash; bool stopped; char err[512]; } Folder;
+typedef struct { char *name, *peer, *state, *versions; bool listen; u32 ip, from; u16 port; } Config;
+extern Config cfg;
+extern Folder *folders;
+extern u32 nfolders;
+extern int me, ino, watch_err;
+extern u32 *wds, nwds, ndirty;
+extern i64 first_event, last_event;
+extern bool rescan, greeted;
+extern u32 *changed; // записи, изменённые после первого прохода; шлются по порядку
+extern size_t changed_head, nchanged;
+void init_scan(void);
+bool is_temp(const char *name, size_t len);
+bool is_internal(const char *name, size_t len);
+void bump(u32 id);
+void announce(u32 id);
+void mark_dirty(u32 id);
+void read_events(void);
+void flush_dirty(void);
+bool reload_rules(void);
+void scan_all(void);
+int parent_dir(u32 id, bool create);
+void drop_dir(void);
+
+// ---- pull.c ----
+
+#define BLOCK (128 << 10)
+enum {
+    IDLE, ASKED, READY, FAILED, DONE,
+    BROKEN, // запись сорвалась, но ответ ещё идёт: повторный запрос смешался бы с его хвостом
+};
+typedef struct {
+    u32 id;
+    bool dead;
+    u8 st;
+    Meta m;
+    u32 ver[2];
+    u32 target, target_len; // место и длина в targets
+    u32 src; // откуда взять совпавшие блоки: старая копия или файл, который пир переименовал
+    i64 err;
+} Need;
+extern Need *needs;
+extern u32 nneeds;
+void init_pull(void);
+bool fits(const char *p, size_t len);
+void receive(const Rec *r, u32 root);
+void retry_failed(void);
+void reset_needs(void);
+void pull(void);
+i64 open_same(u32 id);
+void on_data(u32 n, i64 off, const u8 *p, size_t len);
+void on_end(u32 n, bool ok);
+
+// ---- net.c ----
+
+enum { HELLO = 1, ENTRIES, SYNCED, REQUEST, DATA, END };
+typedef struct {
+    int fd;
+    bool connected, full, has_synced;
+    // Первый проход по индексу: следующая запись; потом шлётся changed.
+    u32 cursor, end;
+    u64 epoch, acked, synced;
+    u64 sent_seq; // номер последнего SYNCED плюс один
+} Peer;
+extern Peer peer;
+extern Buf outb;
+void init_net(void);
+size_t frame(u8 kind);
+void end_frame(size_t at);
+size_t queued(void);
+bool more_to_send(void);
+bool all_sent(void);
+void greet(void);
+void disconnect(i64 e);
+i64 receive_all(void);
+void feed(void);
+i64 send_all(void);

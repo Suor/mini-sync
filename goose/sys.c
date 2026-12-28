@@ -1,0 +1,225 @@
+// Системные вызовы для Goose: срез приходит как { data, len }, ошибка возвращается как -errno.
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/openat2.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/inotify.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct { uint8_t *data; int64_t len; } S;
+typedef struct __attribute__((packed)) { uint64_t size; int64_t mtime; uint16_t mode; uint8_t kind; } Meta;
+
+#define NS 1000000000LL
+#define R(x) ({ int64_t r_ = (x); r_ < 0 ? -(int64_t)errno : r_; })
+#define Z(z, s) char z[4096]; if (s.len >= 4096) return -ENAMETOOLONG; if (s.len) memcpy(z, s.data, s.len); z[s.len] = 0
+
+static void meta(const struct stat *st, Meta *m) {
+    mode_t t = st->st_mode & S_IFMT;
+    m->kind = t == S_IFREG ? 1 : t == S_IFDIR ? 2 : t == S_IFLNK ? 3 : 4;
+    m->mode = m->kind == 3 ? 0777 : st->st_mode & 0777;
+    m->size = m->kind == 1 ? st->st_size : 0;
+    m->mtime = m->kind == 1 ? st->st_mtim.tv_sec * NS + st->st_mtim.tv_nsec : 0;
+}
+
+// Открывает каталог rel внутри root, не проходя по симлинкам ниже корня.
+int64_t ms_open_dir(S root, S rel) {
+    Z(r, root);
+    int64_t top = R(open(r, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (top < 0 || rel.len == 0) return top;
+    char p[4096];
+    int64_t fd = -ENAMETOOLONG;
+    if (rel.len < 4096) {
+        memcpy(p, rel.data, rel.len);
+        p[rel.len] = 0;
+        struct open_how how = { .flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC, .resolve = RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH };
+        fd = R(syscall(SYS_openat2, (int)top, p, &how, sizeof how));
+    }
+    close(top);
+    return fd;
+}
+int64_t ms_open_sub(int32_t dir, S name) { Z(n, name); return R(openat(dir, n, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)); }
+int64_t ms_open_file(int32_t dir, S name) { Z(n, name); return R(openat(dir, n, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)); }
+int64_t ms_create(int32_t dir, S name) { Z(n, name); return R(openat(dir, n, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)); }
+int64_t ms_append(S path) { Z(p, path); return R(open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644)); }
+void ms_close(int32_t fd) { close(fd); }
+int64_t ms_stat(int32_t dir, S name, Meta *m) {
+    Z(n, name);
+    struct stat st;
+    if (fstatat(dir, n, &st, AT_SYMLINK_NOFOLLOW) < 0) return -errno;
+    meta(&st, m);
+    return 0;
+}
+int64_t ms_fstat(int32_t fd, Meta *m) {
+    struct stat st;
+    if (fstat(fd, &st) < 0) return -errno;
+    meta(&st, m);
+    return 0;
+}
+int64_t ms_readlink(int32_t dir, S name, S out) { Z(n, name); return R(readlinkat(dir, n, (char *)out.data, out.len)); }
+int64_t ms_symlink(S target, int32_t dir, S name) { Z(t, target); Z(n, name); return R(symlinkat(t, dir, n)); }
+int64_t ms_rename(int32_t d1, S from, int32_t d2, S to, uint32_t flags) { Z(a, from); Z(b, to); return R(renameat2(d1, a, d2, b, flags)); }
+int64_t ms_unlink(int32_t dir, S name) { Z(n, name); return R(unlinkat(dir, n, 0)); }
+int64_t ms_rmdir(int32_t dir, S name) { Z(n, name); return R(unlinkat(dir, n, AT_REMOVEDIR)); }
+int64_t ms_mkdir(int32_t dir, S name) { Z(n, name); return R(mkdirat(dir, n, 0755)); }
+int64_t ms_chmod(int32_t dir, S name, uint16_t mode) { Z(n, name); return R(fchmodat(dir, n, mode, 0)); }
+int64_t ms_utime(int32_t dir, S name, int64_t t) {
+    Z(n, name);
+    struct timespec ts[2] = { { 0, UTIME_OMIT }, { t / NS, t % NS } };
+    if (ts[1].tv_nsec < 0) ts[1].tv_nsec += NS, ts[1].tv_sec--;
+    return R(utimensat(dir, n, ts, AT_SYMLINK_NOFOLLOW));
+}
+int64_t ms_set_meta(int32_t fd, uint16_t mode, int64_t t) {
+    struct timespec ts[2] = { { 0, UTIME_OMIT }, { t / NS, t % NS } };
+    if (ts[1].tv_nsec < 0) ts[1].tv_nsec += NS, ts[1].tv_sec--;
+    if (fchmod(fd, mode) < 0) return -errno;
+    return R(futimens(fd, ts));
+}
+int64_t ms_pread(int32_t fd, S b, int64_t off) {
+    int64_t n = 0;
+    while (n < b.len) {
+        ssize_t r = pread(fd, b.data + n, b.len - n, off + n);
+        if (r < 0) return -errno;
+        if (r == 0) break;
+        n += r;
+    }
+    return n;
+}
+int64_t ms_pwrite(int32_t fd, S b, int64_t off) {
+    for (int64_t n = 0; n < b.len;) {
+        ssize_t r = pwrite(fd, b.data + n, b.len - n, off + n);
+        if (r < 0) return -errno;
+        n += r;
+    }
+    return 0;
+}
+int64_t ms_write(int32_t fd, S b) {
+    for (int64_t n = 0; n < b.len;) {
+        ssize_t r = write(fd, b.data + n, b.len - n);
+        if (r < 0) return -errno;
+        n += r;
+    }
+    return 0;
+}
+int64_t ms_read(int32_t fd, S b) { return R(read(fd, b.data, b.len)); }
+// Копирует начало src в dst силами ядра; на btrfs — общими экстентами.
+int64_t ms_copy(int32_t src, int32_t dst, int64_t len) {
+    while (len > 0) {
+        ssize_t r = copy_file_range(src, 0, dst, 0, len < 1 << 30 ? len : 1 << 30, 0);
+        if (r < 0) return -errno;
+        if (r == 0) break;
+        len -= r;
+    }
+    return 0;
+}
+int64_t ms_truncate(int32_t fd, int64_t size) { return R(ftruncate(fd, size)); }
+int64_t ms_fsync(int32_t fd) { return R(fsync(fd)); }
+int64_t ms_syncfs(int32_t fd) { return R(syncfs(fd)); }
+int64_t ms_dev(S path) { Z(p, path); struct stat st; return stat(p, &st) < 0 ? -errno : (int64_t)st.st_dev; }
+void ms_start_write(int32_t fd) { sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE); }
+int64_t ms_getdents(int32_t fd, S b) { return R(syscall(SYS_getdents64, fd, b.data, b.len)); }
+int64_t ms_realpath(S path, S out) {
+    Z(p, path);
+    char b[4096];
+    if (!realpath(p, b)) return -errno;
+    int64_t n = strlen(b);
+    if (n > out.len) return -ENAMETOOLONG;
+    memcpy(out.data, b, n);
+    return n;
+}
+int64_t ms_lock(S path) {
+    Z(p, path);
+    int64_t fd = R(open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644));
+    return fd < 0 ? fd : R(flock(fd, LOCK_EX | LOCK_NB));
+}
+
+int64_t ms_inotify(void) { return R(inotify_init1(IN_NONBLOCK | IN_CLOEXEC)); }
+int64_t ms_watch(int32_t ino, S path, uint32_t mask) { Z(p, path); return R(inotify_add_watch(ino, p, mask)); }
+void ms_unwatch(int32_t ino, int32_t wd) { inotify_rm_watch(ino, wd); }
+
+int64_t ms_ip(S s) { Z(z, s); struct in_addr a; return inet_pton(AF_INET, z, &a) == 1 ? (int64_t)a.s_addr : -EINVAL; }
+static struct sockaddr_in addr(uint32_t ip, int32_t port) {
+    return (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = ip };
+}
+int64_t ms_listen(uint32_t ip, int32_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), on = 1;
+    struct sockaddr_in a = addr(ip, port);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    if (bind(fd, (void *)&a, sizeof a) < 0) return -errno;
+    return listen(fd, 8) < 0 ? -errno : fd;
+}
+int64_t ms_accept(int32_t l, uint32_t *ip) {
+    struct sockaddr_in a = { 0 };
+    socklen_t n = sizeof a;
+    int64_t fd = R(accept4(l, (void *)&a, &n, SOCK_NONBLOCK | SOCK_CLOEXEC));
+    *ip = a.sin_addr.s_addr;
+    return fd;
+}
+int64_t ms_connect(uint32_t ip, int32_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    struct sockaddr_in a = addr(ip, port);
+    if (connect(fd, (void *)&a, sizeof a) == 0 || errno == EINPROGRESS) return fd;
+    int e = errno;
+    close(fd);
+    return -e;
+}
+int64_t ms_sock_error(int32_t fd) {
+    int e = 0;
+    socklen_t n = sizeof e;
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &n);
+    return -e;
+}
+void ms_tune(int32_t fd) {
+    int opts[][3] = { { IPPROTO_TCP, TCP_NODELAY, 1 }, { SOL_SOCKET, SO_KEEPALIVE, 1 }, { IPPROTO_TCP, TCP_KEEPIDLE, 60 },
+                      { IPPROTO_TCP, TCP_KEEPINTVL, 15 }, { IPPROTO_TCP, TCP_KEEPCNT, 4 }, { IPPROTO_TCP, TCP_USER_TIMEOUT, 60000 } };
+    for (int i = 0; i < 6; i++) setsockopt(fd, opts[i][0], opts[i][1], &opts[i][2], sizeof(int));
+}
+int64_t ms_recv(int32_t fd, S b) { return R(recv(fd, b.data, b.len, 0)); }
+int64_t ms_send(int32_t fd, S b) { return R(send(fd, b.data, b.len, MSG_NOSIGNAL)); }
+int64_t ms_unix(S path, bool serve) {
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    if (path.len >= (int64_t)sizeof a.sun_path) return -ENAMETOOLONG;
+    memcpy(a.sun_path, path.data, path.len);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | (serve ? SOCK_NONBLOCK : 0), 0);
+    if (!serve) return connect(fd, (void *)&a, sizeof a) < 0 ? -errno : fd;
+    unlink(a.sun_path);
+    return bind(fd, (void *)&a, sizeof a) < 0 || listen(fd, 8) < 0 ? -errno : fd;
+}
+int64_t ms_accept_unix(int32_t l) {
+    int64_t fd = R(accept4(l, 0, 0, SOCK_CLOEXEC));
+    struct timeval t = { 1, 0 };
+    if (fd >= 0) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t), setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
+    return fd;
+}
+int64_t ms_poll(S fds, int64_t ms) { return R(poll((struct pollfd *)fds.data, fds.len, ms)); }
+
+int64_t ms_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec * NS + t.tv_nsec; }
+int64_t ms_mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+// Местное время как YYYYMMDD-HHMMSS; out — ровно 15 байт.
+void ms_stamp(int64_t secs, S out) {
+    struct tm tm;
+    char b[16];
+    localtime_r(&secs, &tm);
+    strftime(b, sizeof b, "%Y%m%d-%H%M%S", &tm);
+    memcpy(out.data, b, out.len);
+}
+int64_t ms_parse_stamp(S s) {
+    char b[16] = { 0 };
+    struct tm tm = { .tm_isdst = -1 };
+    if (s.len != 15) return -1;
+    memcpy(b, s.data, 15);
+    const char *end = strptime(b, "%Y%m%d-%H%M%S", &tm);
+    return end && !*end ? mktime(&tm) : -1;
+}

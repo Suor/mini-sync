@@ -1,0 +1,540 @@
+// Приём: что взять у пира и как поставить на место, не потеряв здешнее.
+#include "ms.h"
+
+// Файлов в одной пачке записи; каждый держит дескриптор, а их обычно не больше 1024.
+#define BATCH 512
+// С какого размера пачки один syncfs выгоднее отдельных fsync: на btrfs они не складываются.
+#define SYNCFS_FROM 32
+
+enum { SKIP, ADOPT, TAKE, CONFLICT };
+typedef struct { u32 need; int fd; } Temp;
+
+Need *needs;
+u32 nneeds;
+static u32 open_needs, next_need;
+static u32 *dels, ndels;
+static u32 *gone, ngone, gone_slots; // удалённые пиром файлы по размеру и mtime
+static Buf targets;
+static u32 asked;
+static u64 asked_bytes, ready_bytes;
+static Temp temp = { .fd = -1 }, *ready;
+static u32 nready;
+static u8 scratch[BLOCK];
+
+void init_pull(void) {
+    needs = reserve(1ull << 34);
+    dels = reserve(1ull << 32);
+    ready = malloc(2 * BATCH * sizeof *ready);
+}
+
+static const char *target(const Need *d) { return d->target_len ? (char *)targets.p + d->target : ""; }
+
+// Обе стороны обязаны выбрать одного победителя.
+static bool newer(Meta a, const u32 *av, Meta b, const u32 *bv) {
+    if ((a.kind == K_DIR) != (b.kind == K_DIR)) return a.kind == K_DIR;
+    if (a.mtime != b.mtime) return a.mtime > b.mtime;
+    if (a.size != b.size) return a.size > b.size;
+    if (av[0] != bv[0]) return av[0] > bv[0];
+    return av[1] > bv[1];
+}
+
+static int plan(u32 id, bool dead, Meta m, const u32 *r, const char *target, size_t len) {
+    Entry *e = &ents[id];
+    u32 *l = e->ver;
+    if (e->state == HIDDEN || r[0] <= l[0] && r[1] <= l[1]) return SKIP;
+    if (e->state == ABSENT) return TAKE;
+    Meta mine = meta_of(id);
+    if (e->state == DEAD && dead) return ADOPT;
+    // Целые секунды во mtime ставят распаковщики: у разных файлов он может совпасть, такие сверит запрос.
+    if (e->state == LIVE && !dead && same_meta(mine, m) && same_target(id, target, len) && (m.kind != K_FILE || m.mtime % SECOND)) return ADOPT;
+    if (l[0] <= r[0] && l[1] <= r[1] || e->state == DEAD) return TAKE;
+    return !dead && newer(m, r, mine, l) ? CONFLICT : SKIP;
+}
+static int plan_need(const Need *d) { return plan(d->id, d->dead, d->m, d->ver, target(d), d->target_len); }
+
+static void settle_version(u32 id, const u32 *ver) {
+    Entry *e = &ents[id];
+    for (int i = 0; i < 2; i++) e->ver[i] = max(e->ver[i], ver[i]);
+    if (!memcmp(e->ver, ver, sizeof e->ver)) {
+        e->seq = 0;
+        log_entry(id);
+    } else {
+        announce(id);
+    }
+}
+
+bool fits(const char *p, size_t len) {
+    if (!len || len >= PATH || is_internal(p, len) || memchr(p, 0, len)) return false;
+    for (const char *end = p + len;; p++) {
+        const char *slash = memchr(p, '/', end - p);
+        size_t n = (slash ? slash : end) - p;
+        if (!n || n > 255 || n == 1 && *p == '.' || n == 2 && !memcmp(p, "..", 2) || is_temp(p, n)) return false;
+        if (!slash) return true;
+        p = slash;
+    }
+}
+
+static u32 *gone_slot(u64 size, i64 mtime) {
+    for (u32 i = (size ^ mtime) * 0x9E3779B97F4A7C15ull >> 32;; i++) {
+        u32 *s = &gone[i & (gone_slots - 1)];
+        // Сам файл мог уже измениться, но тогда open_same его не отдаст.
+        if (*s == NIL || ents[*s].size == size && ents[*s].mtime == mtime) return s;
+    }
+}
+static void gone_add(u32 id) {
+    if (ngone * 2 >= gone_slots) {
+        u32 n = gone_slots, *old = gone;
+        gone_slots = max(n * 2, 256u);
+        gone = malloc(gone_slots * sizeof *gone);
+        if (!gone) die("нет памяти");
+        memset(gone, 0xff, gone_slots * sizeof *gone);
+        for (u32 i = 0; i < n; i++)
+            if (old[i] != NIL) *gone_slot(ents[old[i]].size, ents[old[i]].mtime) = old[i];
+        free(old);
+    }
+    u32 *s = gone_slot(ents[id].size, ents[id].mtime);
+    ngone += *s == NIL;
+    *s = id;
+}
+
+void receive(const Rec *rec, u32 root) {
+    Rules r = folders[root].rules;
+    if (!fits(rec->path, rec->path_len) || ignored(r, first_deep(r, rec->path, rec->path_len))) return;
+    bool dead = rec->state == DEAD;
+    u32 id = intern_path(root, rec->path, rec->path_len);
+    Entry *e = &ents[id];
+    if (dead && e->state == ABSENT) return;
+    int what = plan(id, dead, rec->m, rec->ver, rec->target, rec->target_len);
+    if (what == SKIP) return;
+    if (what == ADOPT) {
+        settle_version(id, rec->ver);
+        return;
+    }
+    if (dead && e->kind == K_FILE && e->size > 0) gone_add(id);
+    Need need = { .id = id, .dead = dead, .m = rec->m, .ver = { rec->ver[0], rec->ver[1] }, .target = targets.len, .target_len = rec->target_len, .src = NIL };
+    put(&targets, rec->target, rec->target_len);
+    if (e->need) {
+        Need *old = &needs[e->need - 1];
+        if (old->st == IDLE || old->st == FAILED) {
+            *old = need;
+            next_need = min(next_need, e->need - 1);
+            return;
+        }
+        old->st = DONE;
+        open_needs--;
+    }
+    needs[nneeds++] = need;
+    open_needs++;
+    e->need = nneeds;
+}
+
+static void finish(Need *d) {
+    d->st = DONE;
+    open_needs--;
+    ents[d->id].need = 0;
+}
+
+static void fail(Need *d, i64 e) {
+    d->st = FAILED;
+    d->err = e;
+}
+
+void retry_failed(void) {
+    for (u32 i = 0; i < nneeds; i++) {
+        if (needs[i].st != FAILED) continue;
+        needs[i].st = IDLE;
+        next_need = min(next_need, i);
+    }
+}
+
+static void clear_needs(void) {
+    release(needs, nneeds * sizeof *needs);
+    release(dels, nneeds * sizeof *dels);
+    nneeds = 0;
+    clear(&targets);
+    free(gone);
+    gone = 0;
+    ngone = gone_slots = 0;
+    open_needs = next_need = 0;
+}
+
+static i64 landed(Need *d) {
+    set_entry(d->id, d->dead ? DEAD : LIVE, d->m, target(d), d->target_len);
+    settle_version(d->id, d->ver);
+    finish(d);
+    return 0;
+}
+
+// Имя временного файла; живёт до следующего вызова.
+static const char *temp_name(const Need *d) {
+    static char name[48];
+    snprintf(name, sizeof name, ".mini-sync.%u.%u", (u32)(d - needs), d->id);
+    return name;
+}
+
+static void drop_file(const Need *d) {
+    int dir = parent_dir(d->id, false);
+    if (dir >= 0) unlinkat(dir, temp_name(d), 0);
+}
+static void discard(Temp t) {
+    close(t.fd);
+    drop_file(&needs[t.need]);
+}
+static void drop_temp(void) {
+    if (temp.fd >= 0) discard(temp);
+    temp.fd = -1;
+}
+
+void reset_needs(void) {
+    for (u32 i = 0; i < nready; i++) discard(ready[i]);
+    drop_temp();
+    for (u32 i = 0; i < nneeds; i++) ents[needs[i].id].need = 0;
+    clear_needs();
+    nready = ndels = asked = 0;
+    asked_bytes = ready_bytes = 0;
+    drop_dir();
+}
+
+// Ошибка, если name не тот, что в индексе: тогда это несканированная правка, терять её нельзя.
+static i64 untouched(u32 id, int dir, const char *name) {
+    Meta m;
+    bool same = !stat_at(dir, name, &m) && same_meta(m, meta_of(id));
+    if (same && m.kind == K_LINK) {
+        char to[PATH];
+        same = same_target(id, to, max(readlinkat(dir, name, to, sizeof to), 0));
+    }
+    if (same) return 0;
+    mark_dirty(id);
+    return E_CHANGED;
+}
+
+// a/b.txt → a/b<mid>.txt
+static void tagged(char *out, size_t size, const char *name, const char *mid) {
+    const char *slash = strrchr(name, '/'), *base = slash ? slash + 1 : name, *dot = strrchr(base, '.');
+    if (!dot) dot = base + strlen(base);
+    snprintf(out, size, "%.*s%s%s", (int)(dot - name), name, mid, dot);
+}
+
+static i64 archive(u32 id, int dir, const char *tmp, const char *now) {
+    char path[PATH], mid[32], rel[PATH + 32], to[2 * PATH];
+    path_of(id, path);
+    snprintf(mid, sizeof mid, "~%s", now);
+    tagged(rel, sizeof rel, path, mid);
+    if (snprintf(to, sizeof to, "%s/%s/%s", cfg.versions, folders[root_of(id)].name, rel) >= (int)sizeof to) return -ENAMETOOLONG;
+    i64 r = R(renameat(dir, tmp, AT_FDCWD, to));
+    if (r != -ENOENT) return r;
+    make_parents(to);
+    return R(renameat(dir, tmp, AT_FDCWD, to));
+}
+
+// Старая версия из tmp уходит в копию-конфликт или в архив версий.
+static i64 retire(u32 id, int dir, const char *tmp, bool conflict) {
+    if (ents[id].kind == K_LINK && !conflict) return R(unlinkat(dir, tmp, 0));
+    char now[16], mid[256], copy[1024];
+    time_t t = now_ns() / SECOND;
+    strftime(now, sizeof now, "%Y%m%d-%H%M%S", localtime(&t));
+    bool again = strstr(name_of(id), ".sync-conflict-");
+    if ((!conflict || again) && !archive(id, dir, tmp, now)) return 0;
+    snprintf(mid, sizeof mid, ".sync-conflict-%s-%s", now, cfg.name);
+    tagged(copy, sizeof copy, name_of(id), mid);
+    return R(renameat2(dir, tmp, dir, copy, RENAME_NOREPLACE));
+}
+
+// Убирает наш файл с места, проверив уже снятый.
+static i64 take_out(const Need *d, int dir, bool conflict) {
+    const char *name = name_of(d->id), *tmp = temp_name(d);
+    if (renameat2(dir, name, dir, tmp, RENAME_NOREPLACE) < 0) return errno == ENOENT ? 0 : -errno;
+    i64 e = untouched(d->id, dir, tmp);
+    if (!e) e = retire(d->id, dir, tmp, conflict);
+    if (e < 0) renameat2(dir, tmp, dir, name, RENAME_NOREPLACE);
+    return e;
+}
+
+// Ставит готовый временный файл на место, если за это время ничего не поменялось.
+static i64 place(Need *d) {
+    int dir = parent_dir(d->id, false);
+    if (dir < 0) return dir;
+    const char *name = name_of(d->id), *tmp = temp_name(d);
+    int what = plan_need(d);
+    if (what == SKIP) {
+        finish(d);
+        return R(unlinkat(dir, tmp, 0));
+    }
+    Entry *e = &ents[d->id];
+    if (e->state == LIVE && e->kind == K_DIR) {
+        if (unlinkat(dir, name, AT_REMOVEDIR) < 0 && errno != ENOENT) return -errno;
+    } else if (e->state == LIVE) {
+        i64 r = R(renameat2(dir, tmp, dir, name, RENAME_EXCHANGE));
+        if (r < 0) {
+            mark_dirty(d->id);
+            return r;
+        }
+        r = untouched(d->id, dir, tmp);
+        if (!r) r = retire(d->id, dir, tmp, what == CONFLICT);
+        if (!r) return landed(d);
+        // В tmp теперь здешний файл, а после ошибки tmp удаляют.
+        renameat2(dir, tmp, dir, name, RENAME_EXCHANGE);
+        return r;
+    }
+    i64 r = R(renameat2(dir, tmp, dir, name, RENAME_NOREPLACE));
+    if (!r) return landed(d);
+    mark_dirty(e->parent);
+    return r;
+}
+
+static i64 place_or_drop(Need *d) {
+    i64 r = place(d);
+    if (r < 0) drop_file(d);
+    return r;
+}
+
+static i64 put_dir(Need *d, bool conflict) {
+    int dir = parent_dir(d->id, true);
+    if (dir < 0) return dir;
+    Entry *e = &ents[d->id];
+    const char *name = name_of(d->id);
+    if (e->state == LIVE && e->kind != K_DIR) {
+        i64 r = take_out(d, dir, conflict);
+        if (r < 0) return r;
+    }
+    i64 r = R(mkdirat(dir, name, 0755));
+    Meta m;
+    if (r < 0 && !(r == -EEXIST && !stat_at(dir, name, &m) && m.kind == K_DIR)) {
+        mark_dirty(e->parent);
+        return r;
+    }
+    r = R(fchmodat(dir, name, d->m.mode, 0));
+    return r < 0 ? r : landed(d);
+}
+
+static i64 put_link(Need *d) {
+    int dir = parent_dir(d->id, true);
+    if (dir < 0) return dir;
+    char to[PATH];
+    if (snprintf(to, sizeof to, "%.*s", (int)d->target_len, target(d)) >= PATH) return -ENAMETOOLONG;
+    i64 r = R(symlinkat(to, dir, temp_name(d)));
+    return r < 0 ? r : place_or_drop(d);
+}
+
+// Содержимое уже то же, меняются только mtime и права.
+static i64 restamp(Need *d) {
+    int dir = parent_dir(d->id, false);
+    if (dir < 0) return dir;
+    const char *name = name_of(d->id);
+    i64 r = untouched(d->id, dir, name);
+    if (!r) r = R(fchmodat(dir, name, d->m.mode, 0));
+    if (!r) r = set_mtime(dir, name, d->m.mtime);
+    return r ? r : landed(d);
+}
+
+// Открывает файл, если он всё ещё тот, что в индексе.
+i64 open_same(u32 id) {
+    int dir = parent_dir(id, false);
+    if (dir < 0) return dir;
+    int fd = R(openat(dir, name_of(id), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
+    if (fd < 0) return fd;
+    Meta m;
+    if (ents[id].state == LIVE && !stat_fd(fd, &m) && same_meta(m, meta_of(id))) return fd;
+    close(fd);
+    mark_dirty(id);
+    return E_CHANGED;
+}
+
+// Дописывает в out хеши блоков файла; при ошибке out остаётся как был.
+static bool hash_file(u32 id, Buf *out) {
+    int fd = open_same(id);
+    if (fd < 0) return false;
+    size_t was = out->len;
+    i64 n = 0;
+    for (u64 off = 0; off < ents[id].size && n >= 0; off += BLOCK)
+        if ((n = pread_all(fd, scratch, BLOCK, off)) >= 0) put64(out, xxh64(scratch, n, 0));
+    close(fd);
+    if (n < 0) out->len = was;
+    return n >= 0;
+}
+
+static void ask(Need *d) {
+    Entry *e = &ents[d->id];
+    u32 src = e->state == LIVE && e->kind == K_FILE ? d->id : gone_slots ? *gone_slot(d->m.size, d->m.mtime) : NIL;
+    char path[PATH];
+    size_t len = path_of(d->id, path), at = frame(REQUEST);
+    put32(&outb, d - needs);
+    put16(&outb, root_of(d->id));
+    put32(&outb, d->ver[0]);
+    put32(&outb, d->ver[1]);
+    put_text(&outb, path, len);
+    d->src = NIL;
+    if (src != NIL) {
+        u64 size = ents[src].size;
+        if ((size == d->m.size || min(size, d->m.size) > BLOCK) && hash_file(src, &outb)) d->src = src;
+    }
+    end_frame(at);
+    d->st = ASKED;
+    asked++;
+    asked_bytes += d->m.size;
+}
+
+static i64 start(Need *d) {
+    if (folders[root_of(d->id)].stopped) return E_STOPPED;
+    int what = plan_need(d);
+    if (what == SKIP) {
+        finish(d);
+        return 0;
+    }
+    if (d->m.kind == K_DIR) return put_dir(d, what == CONFLICT);
+    if (d->m.kind == K_LINK) return put_link(d);
+    Entry *e = &ents[d->id];
+    if (e->state == LIVE && e->kind == K_FILE && e->size == d->m.size && e->mtime == d->m.mtime && d->m.mtime % SECOND) return restamp(d);
+    ask(d);
+    return 0;
+}
+
+static i64 fill_temp(int fd, u32 src, u64 size) {
+    if (src != NIL) {
+        int old = open_same(src);
+        if (old < 0) return old;
+        i64 r = copy_data(old, fd, min(ents[src].size, size));
+        Meta m;
+        if (!r && (stat_fd(old, &m) || !same_meta(m, meta_of(src)))) r = E_CHANGED;
+        close(old);
+        if (r) return r;
+    }
+    return R(ftruncate(fd, size));
+}
+
+static i64 make_temp(Need *d) {
+    int dir = parent_dir(d->id, true);
+    if (dir < 0) return dir;
+    const char *name = temp_name(d);
+    unlinkat(dir, name, 0);
+    int fd = R(openat(dir, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (fd < 0) return fd;
+    temp = (Temp){ d - needs, fd };
+    return fill_temp(fd, d->src, d->m.size);
+}
+
+void on_data(u32 n, i64 off, const u8 *p, size_t len) {
+    Need *d = &needs[n];
+    if (d->st != ASKED) return;
+    i64 r = temp.fd < 0 ? make_temp(d) : 0;
+    if (!r) r = pwrite_all(temp.fd, p, len, off);
+    if (!r) return;
+    fail(d, r);
+    d->st = BROKEN;
+    drop_temp();
+}
+
+static i64 end_file(Need *d, bool ok) {
+    if (!ok) return E_PEER;
+    if (temp.fd < 0) {
+        if (d->src == d->id && ents[d->id].size == d->m.size) return restamp(d);
+        i64 r = make_temp(d);
+        if (r) return r;
+    }
+    i64 r = set_meta(temp.fd, d->m);
+    if (r) return r;
+    // Запись начинается сразу, чтобы fsync пачки не ждал каждый файл отдельно.
+    sync_file_range(temp.fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+    d->st = READY;
+    ready_bytes += d->m.size;
+    ready[nready++] = temp;
+    temp.fd = -1;
+    return 0;
+}
+
+void on_end(u32 n, bool ok) {
+    Need *d = &needs[n];
+    asked--;
+    asked_bytes -= d->m.size;
+    if (d->st == ASKED) {
+        i64 r = end_file(d, ok);
+        if (r) fail(d, r);
+    } else if (d->st == BROKEN) {
+        d->st = FAILED;
+    }
+    drop_temp();
+}
+
+static void commit(void) {
+    // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
+    bool all = nready >= SYNCFS_FROM && !syncfs(ready[0].fd);
+    i64 synced[nready + 1];
+    for (u32 i = 0; i < nready; i++) synced[i] = all ? 0 : R(fsync(ready[i].fd));
+    for (u32 i = 0; i < nready; i++) {
+        Need *d = &needs[ready[i].need];
+        if (d->st != READY || synced[i] < 0) {
+            discard(ready[i]);
+            if (d->st == READY) fail(d, synced[i]);
+            continue;
+        }
+        close(ready[i].fd);
+        i64 r = place_or_drop(d);
+        if (r < 0) fail(d, r);
+    }
+    nready = 0;
+    ready_bytes = 0;
+}
+
+static i64 delete(Need *d) {
+    if (folders[root_of(d->id)].stopped) return E_STOPPED;
+    if (plan_need(d) == SKIP) {
+        finish(d);
+        return 0;
+    }
+    Entry *e = &ents[d->id];
+    if (e->state != LIVE) return landed(d);
+    int dir = parent_dir(d->id, false);
+    if (dir == -ENOENT) return landed(d);
+    if (dir < 0) return dir;
+    if (e->kind != K_DIR) {
+        i64 r = take_out(d, dir, false);
+        return r < 0 ? r : landed(d);
+    }
+    bool waiting = false, ours = false;
+    for (u32 c = e->child; c != NIL; c = ents[c].next)
+        if (ents[c].state == LIVE) *(ents[c].need ? &waiting : &ours) = true;
+    if (ours) {
+        // Внутри появилось наше: каталог остаётся и возвращается пиру.
+        for (int i = 0; i < 2; i++) e->ver[i] = max(e->ver[i], d->ver[i]);
+        bump(d->id);
+        finish(d);
+        return 0;
+    }
+    if (waiting) return E_WAIT;
+    if (unlinkat(dir, name_of(d->id), AT_REMOVEDIR) < 0 && errno != ENOTEMPTY && errno != ENOENT) return -errno;
+    return landed(d);
+}
+
+// Доводит принятое до диска; true, когда не осталось ничего.
+static bool pull_all(void) {
+    while (next_need < nneeds && asked < BATCH && asked_bytes < 64 << 20) {
+        Need *d = &needs[next_need++];
+        if (d->st != IDLE) continue;
+        if (d->dead) {
+            dels[ndels++] = d - needs;
+            continue;
+        }
+        i64 r = start(d);
+        if (r < 0) fail(d, r);
+    }
+    if (!asked || nready >= BATCH || ready_bytes > 64 << 20) commit();
+    if (asked || next_need < nneeds) return false;
+    // Дети идут после родителей, удалять надо наоборот; и только когда с удаляемых всё скопировано.
+    while (ndels) {
+        Need *d = &needs[dels[--ndels]];
+        if (d->st != IDLE) continue;
+        i64 r = delete(d);
+        if (r < 0) fail(d, r);
+    }
+    return !open_needs;
+}
+
+void pull(void) {
+    if (!peer.has_synced) return;
+    if (pull_all()) {
+        if (nneeds) clear_needs();
+        set_seen(peer.epoch, peer.synced);
+    }
+    drop_dir();
+    save();
+}
