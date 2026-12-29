@@ -39,7 +39,7 @@ class Node:
     """У Rust настройка в одном файле, у Goose и C — прежняя, с правилами в самой папке."""
 
     def __init__(self, kind, home, name, port, peer, peer_port, listens=True):
-        self.kind, self.home, self.name = kind, home, name
+        self.kind, self.home, self.name, self.port = kind, home, name, port
         self.log = home / "log"
         self.proc = None
         self.dir = home / "work"

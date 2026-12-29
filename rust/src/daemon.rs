@@ -1784,6 +1784,9 @@ impl Daemon {
         let now = Instant::now();
         let (mut tick, mut rescan, mut cleanup, mut dial, mut events) = (now + TICK, now + RESCAN, now, now, now);
         let mut bind = now;
+        // Разные сроки, чтобы встречные вызовы не сталкивались раз за разом.
+        let first_redial = Duration::from_secs(if self.leads() { 1 } else { 2 });
+        let mut redial = first_redial;
         let mut pace = EVENTS_FIRST;
         loop {
             let now = Instant::now();
@@ -1898,8 +1901,11 @@ impl Daemon {
                 if let Err(e) = r {
                     let worked = self.peer.as_ref().is_some_and(|p| p.hello || p.incoming);
                     self.disconnect(&e.to_string(), true);
-                    // Разные сроки, чтобы встречные вызовы не сталкивались раз за разом.
-                    dial = Instant::now() + if worked { Duration::from_secs(if self.leads() { 1 } else { 2 }) } else { RECONNECT };
+                    if worked {
+                        redial = first_redial;
+                    }
+                    dial = Instant::now() + redial;
+                    redial = (redial * 2).min(RECONNECT);
                 }
             }
             if fds[2].revents != 0 {

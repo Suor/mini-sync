@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from conftest import BIN, until
+from conftest import BIN, free_port, until
 
 RUST = pytest.mark.parametrize("pair", [("rust", "rust")], indirect=True, ids="-".join)
 CONFIG = {"~/.config/mini-sync": []}
@@ -133,6 +133,16 @@ def test_config_errors(tmp_path, text, error):
     conf.write_text(text)
     r = subprocess.run([BIN["rust"], "-n", "aaa", "-c", conf, "check"], env={"HOME": str(tmp_path)}, capture_output=True, text=True)
     assert r.stderr == f"{conf}{error}\n"
+
+
+@RUST
+def test_restarted_peer_is_found_soon(pair):
+    a, b = pair.a, pair.b
+    # Позвонить может только a: по адресу, который знает b, никого нет.
+    b.hosts = f"[hosts]\nbbb = 127.0.0.1:{b.port}\naaa = 127.0.0.1:{free_port()}\n"
+    b.configure({"~/work": []})
+    a.start(), b.start()
+    until(lambda: a.settled() and b.settled(), "соединились", timeout=10)
 
 
 @RUST
