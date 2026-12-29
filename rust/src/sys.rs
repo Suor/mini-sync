@@ -95,8 +95,7 @@ pub fn readlinkat(dir: i32, name: &CStr) -> Result<Vec<u8>> {
 }
 
 pub fn rename(d1: i32, from: &CStr, d2: i32, to: &CStr, flags: u32) -> Result<()> {
-    // В musl обёртки нет.
-    check(unsafe { libc::syscall(libc::SYS_renameat2, d1, from.as_ptr(), d2, to.as_ptr(), flags) } as i32).map(|_| ())
+    check(unsafe { libc::renameat2(d1, from.as_ptr(), d2, to.as_ptr(), flags) }).map(|_| ())
 }
 
 pub fn unlinkat(dir: i32, name: &CStr, flags: i32) -> Result<()> {

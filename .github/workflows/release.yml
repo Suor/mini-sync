@@ -14,13 +14,14 @@ jobs:
           - {arch: aarch64, runner: ubuntu-24.04-arm}
     runs-on: ${{ matrix.runner }}
     env:
-      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      TARGET: ${{ matrix.arch }}-unknown-linux-gnu
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v7
       - name: Tag matches the version
         if: github.ref_type == 'tag'
         run: grep -qx "version = \"$GITHUB_REF_NAME\"" rust/Cargo.toml
-      - run: rustup update stable && rustup default stable && rustup target add "$TARGET"
+      - run: rustup update stable && rustup default stable
       - run: cargo build --release --locked --target "$TARGET" --manifest-path rust/Cargo.toml
       - run: make -C c
       - run: pipx install pytest
