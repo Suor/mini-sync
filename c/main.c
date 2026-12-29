@@ -9,9 +9,8 @@
 
 #define SETTLE 1000
 #define SETTLE_MAX 10000
-// Очередь inotify читается не чаще: ядро склеивает повторы, пока её не читают. После затишья шаг растёт от малого.
+// Очередь inotify читается не чаще: ядро склеивает повторы, пока её не читают. После затишья шаг растёт от нуля.
 #define EVENTS_EVERY 250
-#define EVENTS_FIRST 10
 #define RECONNECT 15000
 #define TICK 60000
 #define RESCAN 3600000
@@ -232,7 +231,7 @@ static _Noreturn void run(int ctl) {
     for (Folder *f = folders; f < folders + nfolders; f++) sum = sum_rules(&f->rules, xxh64(f->name, strlen(f->name), sum));
     set_rules_hash(sum);
     scan_all();
-    i64 now = mono_ms(), tick = now + TICK, next_scan = now + RESCAN, cleanup = now, next_dial = now, next_events = now, pace = EVENTS_FIRST;
+    i64 now = mono_ms(), tick = now + TICK, next_scan = now + RESCAN, cleanup = now, next_dial = now, next_events = now, pace = 0;
     i64 next_bind = now, config_due = now;
     // Разные сроки, чтобы встречные вызовы не сталкивались раз за разом.
     i64 first_redial = me ? 1000 : 2000, redial = first_redial;
@@ -302,7 +301,7 @@ static _Noreturn void run(int ctl) {
         if (fds[0].revents) {
             read_events();
             i64 t = mono_ms();
-            pace = t > next_events + EVENTS_EVERY ? EVENTS_FIRST : min(pace * 2, EVENTS_EVERY);
+            pace = t > next_events + EVENTS_EVERY ? 0 : min(pace * 2 + 1, EVENTS_EVERY);
             next_events = t + pace;
         }
         if (fds[4].revents) {

@@ -26,9 +26,8 @@ const BATCH: usize = 512;
 const SYNCFS_FROM: usize = 32;
 const SETTLE: Duration = Duration::from_secs(1);
 const SETTLE_MAX: Duration = Duration::from_secs(10);
-/// Очередь inotify читается не чаще: ядро склеивает повторы, пока её не читают. После затишья шаг растёт от малого.
+/// Очередь inotify читается не чаще: ядро склеивает повторы, пока её не читают. После затишья шаг растёт от нуля.
 const EVENTS_EVERY: Duration = Duration::from_millis(250);
-const EVENTS_FIRST: Duration = Duration::from_millis(10);
 const RECONNECT: Duration = Duration::from_secs(15);
 /// Сколько мелкого содержимого уходит вслед за объявлением, не дожидаясь запроса: на далёкой связи он стоит дороже.
 const PUSH: u64 = 256 << 10;
@@ -1787,7 +1786,7 @@ impl Daemon {
         // Разные сроки, чтобы встречные вызовы не сталкивались раз за разом.
         let first_redial = Duration::from_secs(if self.leads() { 1 } else { 2 });
         let mut redial = first_redial;
-        let mut pace = EVENTS_FIRST;
+        let mut pace = Duration::ZERO;
         loop {
             let now = Instant::now();
             // Адрес может появиться позже программы: сеть при включении поднимается не сразу.
@@ -1874,7 +1873,7 @@ impl Daemon {
             if fds[0].revents != 0 {
                 self.read_events();
                 let now = Instant::now();
-                pace = if now > events + EVENTS_EVERY { EVENTS_FIRST } else { (pace * 2).min(EVENTS_EVERY) };
+                pace = if now > events + EVENTS_EVERY { Duration::ZERO } else { (pace * 2 + Duration::from_millis(1)).min(EVENTS_EVERY) };
                 events = now + pace;
             }
             if fds[4].revents != 0 {

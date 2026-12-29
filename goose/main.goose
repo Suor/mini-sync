@@ -14,9 +14,8 @@ import net;
 
 const SETTLE = 1000;
 const SETTLE_MAX = 10000;
-// Очередь inotify читается не чаще: ядро склеивает повторы, пока её не читают. После затишья шаг растёт от малого.
+// Очередь inotify читается не чаще: ядро склеивает повторы, пока её не читают. После затишья шаг растёт от нуля.
 const EVENTS_EVERY = 250;
-const EVENTS_FIRST = 10;
 const RECONNECT = 15000;
 const TICK = 60000;
 const RESCAN = 3600000;
@@ -242,7 +241,7 @@ fn run(ctl: i32) {
     var cleanup = now;
     var dial = now;
     var next_events = now;
-    var pace = EVENTS_FIRST;
+    var pace = 0;
     var next_bind = now;
     var config_due = now;
     // Разные сроки, чтобы встречные вызовы не сталкивались раз за разом.
@@ -316,7 +315,7 @@ fn run(ctl: i32) {
         if fds[0].revents != 0 {
             read_events();
             let t = ms_mono();
-            pace = if t > next_events + EVENTS_EVERY { EVENTS_FIRST } else { min(pace * 2, EVENTS_EVERY) };
+            pace = if t > next_events + EVENTS_EVERY { 0 } else { min(pace * 2 + 1, EVENTS_EVERY) };
             next_events = t + pace;
         }
         if fds[4].revents != 0 {
