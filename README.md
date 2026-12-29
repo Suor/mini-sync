@@ -6,6 +6,9 @@ Folder sync between two laptops, written three times — in Rust, in [Goose](htt
 All three do the same, share the config and the protocol, and any two can be paired. The Rust one is released, the other two
 are kept for comparison.
 
+An edited file arrives 10 to 200 times faster than with Syncthing or Mutagen, on 4 to 70 times less CPU and 13 to 22 times
+less memory, see [Measurements](#measurements).
+
 ## Installing
 
 A static binary from the [latest release](https://github.com/Suor/mini-sync/releases/latest), `aarch64` for ARM:
