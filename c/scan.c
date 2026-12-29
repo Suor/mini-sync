@@ -315,13 +315,18 @@ void mark_dirty(u32 id) {
     dirty[ndirty++] = id;
 }
 
-static void hurry(u32 id) {
-    // Ссылка git не должна обогнать объекты, на которые указывает.
+// Там важен порядок: ссылка не должна обогнать объекты, на которые указывает.
+bool in_git(u32 id) {
     for (u32 up = id; !is_root(up);) {
         up = ents[up].parent;
         size_t len = ents[up].name_len;
-        if (len >= 4 && !memcmp(name_of(up) + len - 4, ".git", 4)) return;
+        if (len >= 4 && !memcmp(name_of(up) + len - 4, ".git", 4)) return true;
     }
+    return false;
+}
+
+static void hurry(u32 id) {
+    if (in_git(id)) return;
     mark_dirty(id);
     if (ents[id].hot) return;
     ents[id].hot = true;

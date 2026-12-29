@@ -364,13 +364,18 @@ fn mark_dirty(id: u32) {
     dirty.push(id);
 }
 
-fn hurry(id: u32) {
-    // Ссылка git не должна обогнать объекты, на которые указывает.
+// Там важен порядок: ссылка не должна обогнать объекты, на которые указывает.
+fn in_git(id: u32) -> bool {
     var up = id;
     while ents[up].parent != up {
         up = ents[up].parent;
-        if ends_with(name_of(up), ".git") { return; }
+        if ends_with(name_of(up), ".git") { return true; }
     }
+    return false;
+}
+
+fn hurry(id: u32) {
+    if in_git(id) { return; }
     mark_dirty(id);
     let e .= ents[id];
     if e.hot { return; }

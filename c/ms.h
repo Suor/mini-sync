@@ -155,6 +155,7 @@ bool is_internal(const char *name, size_t len);
 void bump(u32 id);
 void announce(u32 id);
 void mark_dirty(u32 id);
+bool in_git(u32 id);
 void read_events(void);
 void flush_quick(void);
 void flush_dirty(void);
@@ -166,6 +167,8 @@ void drop_dir(void);
 // ---- pull.c ----
 
 #define BLOCK (128 << 10)
+// Файлов в одной пачке записи; каждый держит дескриптор, а их обычно не больше 1024.
+#define BATCH 512
 enum {
     IDLE, ASKED, READY, FAILED, DONE,
     BROKEN, // запись сорвалась, но ответ ещё идёт: повторный запрос смешался бы с его хвостом
@@ -178,6 +181,7 @@ typedef struct {
     u32 ver[2];
     u32 target, target_len; // место и длина в targets
     u32 src; // откуда взять совпавшие блоки: старая копия или файл, который пир переименовал
+    bool resume; // блоки берутся из partial
     i64 err;
 } Need;
 extern Need *needs;
@@ -186,15 +190,17 @@ void init_pull(void);
 bool fits(const char *p, size_t len);
 void receive(const Rec *r, u32 root);
 void retry_failed(void);
-void reset_needs(void);
+void reset_needs(bool keep);
+void drop_partial(void);
 void pull(void);
 i64 open_same(u32 id);
 void on_data(u32 n, i64 off, const u8 *p, size_t len);
 void on_end(u32 n, bool ok);
+void on_content(u32 id, u32 v0, u32 v1, const u8 *p, size_t len);
 
 // ---- net.c ----
 
-enum { HELLO = 1, ENTRIES, SYNCED, REQUEST, DATA, END };
+enum { HELLO = 1, ENTRIES, SYNCED, REQUEST, DATA, END, CONTENT };
 typedef struct {
     int fd;
     bool connected, full, has_synced;
@@ -211,8 +217,10 @@ void end_frame(size_t at);
 size_t queued(void);
 bool more_to_send(void);
 bool all_sent(void);
+void tune(int fd);
 void greet(void);
-void disconnect(i64 e);
+// keep: принятое ещё годится.
+void disconnect(i64 e, bool keep);
 i64 receive_all(void);
 void feed(void);
 i64 send_all(void);

@@ -252,7 +252,8 @@ fn accept_peer(listener: i32) {
             continue;
         }
         // Старое соединение могло остаться от уснувшего ноутбука.
-        disconnect(E_CLOSED);
+        disconnect(E_CLOSED, true);
+        ms_tune(fd as! i32);
         peer.fd = fd as! i32;
         greet();
     }
@@ -279,7 +280,7 @@ fn run(ctl: i32) {
         now = ms_mono();
         if now >= tick {
             tick = now + TICK;
-            if reload_rules() { disconnect(E_CLOSED); }
+            if reload_rules() { disconnect(E_CLOSED, false); }
             retry_failed();
         }
         if now >= next_scan || rescan {
@@ -305,7 +306,7 @@ fn run(ctl: i32) {
         }
         if peer.connected && queued() > 0 {
             let e = send_all();
-            if e < 0 { disconnect(e); }
+            if e < 0 { disconnect(e, true); }
         }
 
         var due = min(min(tick, next_scan), cleanup);
@@ -338,8 +339,8 @@ fn run(ctl: i32) {
         if fds[3].revents != 0 {
             let e = on_socket(fds[3].revents);
             if e < 0 {
-                disconnect(e);
-                dial = ms_mono() + RECONNECT;
+                dial = ms_mono() + (if greeted { 1000 } else { RECONNECT });
+                disconnect(e, true);
             }
         }
         if fds[2].revents != 0 { accept_peer(listener); }

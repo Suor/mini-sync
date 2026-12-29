@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use xxhash_rust::xxh64::xxh64;
 
 const BLOCK: usize = 128 << 10;
-const OUT_HIGH: usize = 1 << 20;
+/// Очередь на отправку держится короткой, чтобы правка не ждала большой файл.
+const OUT_HIGH: usize = 256 << 10;
 /// Файлов в одной пачке записи; каждый держит дескриптор, а их обычно не больше 1024.
 const BATCH: usize = 512;
 /// С какого размера пачки один syncfs выгоднее отдельных fsync: на btrfs они не складываются.
@@ -28,9 +29,13 @@ const SETTLE_MAX: Duration = Duration::from_secs(10);
 const EVENTS_EVERY: Duration = Duration::from_millis(250);
 const EVENTS_FIRST: Duration = Duration::from_millis(10);
 const RECONNECT: Duration = Duration::from_secs(15);
+/// Сколько мелкого содержимого уходит вслед за объявлением, не дожидаясь запроса: на далёкой связи он стоит дороже.
+const PUSH: u64 = 256 << 10;
 const TICK: Duration = Duration::from_secs(60);
 const RESCAN: Duration = Duration::from_secs(3600);
 const CLEANUP: Duration = Duration::from_secs(86400);
+
+const TCP_RTO_MAX_MS: i32 = 44;
 
 const HELLO: u8 = 1;
 const ENTRIES: u8 = 2;
@@ -38,7 +43,8 @@ const SYNCED: u8 = 3;
 const REQUEST: u8 = 4;
 const DATA: u8 = 5;
 const END: u8 = 6;
-const PROTOCOL: &[u8] = b"mini-sync 1";
+const CONTENT: u8 = 7;
+const PROTOCOL: &[u8] = b"mini-sync 2";
 
 struct Folder {
     name: String,
@@ -68,6 +74,8 @@ struct Need {
     err: String,
     /// Откуда взять совпавшие блоки: старая копия или файл, который пир переименовал.
     src: Option<u32>,
+    /// Блоки берутся из `partial`.
+    resume: bool,
 }
 
 enum Plan {
@@ -79,6 +87,13 @@ enum Plan {
 
 struct Temp {
     need: usize,
+    file: Fd,
+}
+
+/// Файл, недокачанный до обрыва.
+struct Partial {
+    id: u32,
+    name: CString,
     file: Fd,
 }
 
@@ -108,6 +123,7 @@ struct Peer {
     acked: u64,
     synced: Option<u64>,
     serve: VecDeque<Serve>,
+    push: u64,
 }
 
 impl Peer {
@@ -127,6 +143,7 @@ impl Peer {
             acked: 0,
             synced: None,
             serve: VecDeque::new(),
+            push: PUSH,
         }
     }
 
@@ -175,9 +192,30 @@ pub struct Daemon {
     asked: usize,
     asked_bytes: u64,
     temp: Option<Temp>,
+    partial: Option<Partial>,
     ready: Vec<Temp>,
     ready_bytes: u64,
+    /// Пришло без запроса, большой файл впереди него не задержит.
+    pushed: bool,
     dir_cache: Option<(u32, Rc<Fd>)>,
+}
+
+fn tune(fd: i32) {
+    for (level, opt, val) in [
+        (libc::IPPROTO_TCP, libc::TCP_NODELAY, 1),
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4),
+        (libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 300_000),
+        (libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, 128 << 10),
+        // Иначе после пропажи сети следующая попытка будет через столько же, сколько её не было.
+        (libc::IPPROTO_TCP, TCP_RTO_MAX_MS, 2000),
+    ] {
+        unsafe { libc::setsockopt(fd, level, opt, &val as *const i32 as *const _, 4) };
+    }
+    // cubic принимает потери и дрожь задержки за затор. Без модуля tcp_bbr останется он.
+    unsafe { libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_CONGESTION, c"bbr".as_ptr() as *const _, 3) };
 }
 
 fn is_temp(name: &[u8]) -> bool {
@@ -199,6 +237,16 @@ fn tagged(name: &[u8], mid: &str) -> Vec<u8> {
     let base = name.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
     let dot = name[base..].iter().rposition(|&b| b == b'.').map_or(name.len(), |i| base + i);
     [&name[..dot], mid.as_bytes(), &name[dot..]].concat()
+}
+
+fn hash_blocks(fd: i32, size: u64) -> Result<Vec<u64>> {
+    let mut buf = vec![0; BLOCK];
+    let mut out = vec![];
+    for off in (0..size).step_by(BLOCK) {
+        let n = sys::pread(fd, &mut buf, off)?;
+        out.push(xxh64(&buf[..n], 0));
+    }
+    Ok(out)
 }
 
 fn retry(why: &str) -> Error {
@@ -244,8 +292,10 @@ impl Daemon {
             asked: 0,
             asked_bytes: 0,
             temp: None,
+            partial: None,
             ready: vec![],
             ready_bytes: 0,
+            pushed: false,
             dir_cache: None,
         })
     }
@@ -567,14 +617,21 @@ impl Daemon {
         }
     }
 
-    fn hurry(&mut self, id: u32) {
-        // Ссылка git не должна обогнать объекты, на которые указывает.
+    /// Там важен порядок: ссылка не должна обогнать объекты, на которые указывает.
+    fn in_git(&self, id: u32) -> bool {
         let mut up = id;
         while self.ix.e[up as usize].parent != up {
             up = self.ix.e[up as usize].parent;
             if self.ix.name(up).ends_with(b".git") {
-                return;
+                return true;
             }
+        }
+        false
+    }
+
+    fn hurry(&mut self, id: u32) {
+        if self.in_git(id) {
+            return;
         }
         self.mark(id);
         if !std::mem::replace(&mut self.ix.e[id as usize].hot, true) {
@@ -775,7 +832,7 @@ impl Daemon {
         if dead && e.kind == FILE && e.size > 0 {
             self.gone.insert((e.size, e.mtime), id);
         }
-        let need = Need { id, dead, m: rec.meta(), ver: rec.ver, target: rec.target, st: St::Idle, err: String::new(), src: None };
+        let need = Need { id, dead, m: rec.meta(), ver: rec.ver, target: rec.target, st: St::Idle, err: String::new(), src: None, resume: false };
         if e.need > 0 {
             let old = &mut self.needs[e.need as usize - 1];
             if matches!(old.st, St::Idle | St::Failed) {
@@ -833,10 +890,11 @@ impl Daemon {
                 self.fail(n, e);
             }
         }
-        if self.asked == 0 || self.ready.len() >= BATCH || self.ready_bytes > 64 << 20 {
+        if self.asked == 0 || self.pushed || self.ready.len() >= BATCH || self.ready_bytes > 64 << 20 {
             self.commit();
         }
         if self.asked == 0 && self.next == self.needs.len() {
+            self.drop_partial();
             // Дети идут после родителей, удалять надо наоборот; и только когда с удаляемых всё скопировано.
             while let Some(n) = self.dels.pop() {
                 if self.needs[n].st == St::Idle && let Err(e) = self.delete(n) {
@@ -1068,8 +1126,13 @@ impl Daemon {
         let own = (e.state == LIVE && e.kind == FILE).then_some(id);
         let src = own.or_else(|| self.gone.get(&(m.size, m.mtime)).copied());
         let mut hashes = vec![];
-        self.needs[n].src = None;
-        if let Some(s) = src {
+        (self.needs[n].src, self.needs[n].resume) = (None, false);
+        if let Some(p) = self.partial.as_ref().filter(|p| p.id == id)
+            && let Ok(h) = hash_blocks(p.file.0, m.size)
+        {
+            hashes = h;
+            self.needs[n].resume = true;
+        } else if let Some(s) = src {
             let size = self.ix.e[s as usize].size;
             if (size == m.size || size.min(m.size) > BLOCK as u64) && let Ok(h) = self.hash_file(s) {
                 hashes = h;
@@ -1105,19 +1168,26 @@ impl Daemon {
 
     fn hash_file(&mut self, id: u32) -> Result<Vec<u64>> {
         let file = self.open_file(id)?;
-        let mut buf = vec![0; BLOCK];
-        let mut out = vec![];
-        for off in (0..self.ix.e[id as usize].size).step_by(BLOCK) {
-            let n = sys::pread(file.0, &mut buf, off)?;
-            out.push(xxh64(&buf[..n], 0));
+        hash_blocks(file.0, self.ix.e[id as usize].size)
+    }
+
+    fn drop_partial(&mut self) {
+        let Some(p) = self.partial.take() else { return };
+        if let Ok(dir) = self.parent_dir(p.id, false) {
+            let _ = sys::unlinkat(dir.0, &p.name, 0);
         }
-        Ok(out)
     }
 
     fn make_temp(&mut self, n: usize) -> Result<Temp> {
         let (id, size, src) = (self.needs[n].id, self.needs[n].m.size, self.needs[n].src);
         let dir = self.parent_dir(id, true)?;
         let name = self.temp_name(n);
+        if std::mem::take(&mut self.needs[n].resume) {
+            let p = self.partial.take().ok_or_else(|| retry("нет начатого"))?;
+            sys::rename(dir.0, &p.name, dir.0, &name, 0)?;
+            sys::check(unsafe { libc::ftruncate(p.file.0, size as i64) })?;
+            return Ok(Temp { need: n, file: p.file });
+        }
         let _ = sys::unlinkat(dir.0, &name, 0);
         let file = sys::openat(dir.0, &name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600)?;
         let t = Temp { need: n, file };
@@ -1181,18 +1251,67 @@ impl Daemon {
             Some(t) => t,
             None => self.make_temp(n)?,
         };
+        self.arrived(t)
+    }
+
+    fn arrived(&mut self, t: Temp) -> Result<()> {
+        let m = self.needs[t.need].m;
         sys::set_meta(t.file.0, m.mode, m.mtime)?;
         // Запись начинается сразу, чтобы fsync пачки не ждал каждый файл отдельно.
         unsafe { libc::sync_file_range(t.file.0, 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
-        self.needs[n].st = St::Ready;
+        self.needs[t.need].st = St::Ready;
         self.ready_bytes += m.size;
         self.ready.push(t);
         Ok(())
     }
 
+    /// Содержимое, пришедшее без запроса. Что не подошло, запросит `pull`.
+    fn content(&mut self, id: u32, ver: [u32; 2], bytes: &[u8]) -> Result<()> {
+        let e = self.ix.e[id as usize];
+        let Some(n) = (e.need as usize).checked_sub(1) else { return Ok(()) };
+        let need = &self.needs[n];
+        let m = need.m;
+        if need.st != St::Idle || need.dead || need.ver != ver || m.kind != FILE || m.size != bytes.len() as u64
+            || bytes.len() > BLOCK
+            || self.ready.len() >= BATCH || self.folders[self.ix.root(id) as usize].err.is_some()
+        {
+            return Ok(());
+        }
+        if e.state == LIVE && e.kind == FILE && e.size == m.size {
+            if e.mtime == m.mtime {
+                return Ok(());
+            }
+            if self.hash_file(id)?.first().is_none_or(|&h| h == xxh64(bytes, 0)) {
+                return self.restamp(n);
+            }
+        }
+        let t = self.make_temp(n)?;
+        if let Err(e) = sys::pwrite(t.file.0, bytes, 0) {
+            self.discard(t);
+            return Err(e);
+        }
+        self.pushed = true;
+        self.arrived(t)
+    }
+
+    /// Ставит принятое на место; внутри git — только то, перед чем уже ничего не ждут.
     fn commit(&mut self) {
-        let ready = std::mem::take(&mut self.ready);
-        self.ready_bytes = 0;
+        if self.ready.is_empty() {
+            return;
+        }
+        self.pushed = false;
+        let waits = |n: &Need| !n.dead && matches!(n.st, St::Idle | St::Asked | St::Broken);
+        let first = self.needs.iter().position(waits).unwrap_or(self.needs.len());
+        let (ready, rest) = std::mem::take(&mut self.ready).into_iter().partition(|t: &Temp| {
+            let id = self.needs[t.need].id;
+            t.need < first || !self.in_git(id)
+        });
+        let ready: Vec<Temp> = ready;
+        self.ready = rest;
+        if ready.is_empty() {
+            return;
+        }
+        self.ready_bytes = self.ready.iter().map(|t| self.needs[t.need].m.size).sum();
         // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
         let sync = |t: &Temp| sys::check(unsafe { libc::fsync(t.file.0) });
         let failed: Vec<Option<Error>> = if ready.len() < SYNCFS_FROM {
@@ -1225,17 +1344,6 @@ impl Daemon {
         let (j, names) = (&self.journal, &self.names);
         let p = self.peer.as_mut().unwrap();
         p.connected = true;
-        let fd = p.sock.as_raw_fd();
-        for (level, opt, val) in [
-            (libc::IPPROTO_TCP, libc::TCP_NODELAY, 1),
-            (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
-            (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60),
-            (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15),
-            (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4),
-            (libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 60_000),
-        ] {
-            unsafe { libc::setsockopt(fd, level, opt, &val as *const i32 as *const _, 4) };
-        }
         p.frame(HELLO, |b| {
             put_text(b, PROTOCOL);
             put_text(b, self.cfg.name.as_bytes());
@@ -1248,9 +1356,19 @@ impl Daemon {
         });
     }
 
-    fn disconnect(&mut self, why: &str) {
+    /// `keep`: принятое ещё годится.
+    fn disconnect(&mut self, why: &str, keep: bool) {
         if self.peer.as_ref().is_some_and(|p| p.hello) {
             eprintln!("пир отключился: {why}");
+        }
+        if keep {
+            self.commit();
+        } else {
+            self.drop_partial();
+        }
+        if let Some(t) = self.temp.take_if(|t| keep && self.needs[t.need].st == St::Asked && self.needs[t.need].m.size > BLOCK as u64) {
+            self.drop_partial();
+            self.partial = Some(Partial { id: self.needs[t.need].id, name: self.temp_name(t.need), file: t.file });
         }
         self.peer = None;
         let temps: Vec<Temp> = std::mem::take(&mut self.ready).into_iter().chain(self.temp.take()).collect();
@@ -1265,6 +1383,7 @@ impl Daemon {
         self.gone.clear();
         self.changed.clear();
         self.dir_cache = None;
+        self.save();
     }
 
     fn dial(&mut self) {
@@ -1277,6 +1396,7 @@ impl Daemon {
             sin_zero: [0; 8],
         };
         let sock = unsafe { TcpStream::from_raw_fd(fd) };
+        tune(fd);
         let r = unsafe { libc::connect(fd, &sa as *const _ as *const _, size_of_val(&sa) as u32) };
         if r == 0 || is(&Error::last_os_error(), libc::EINPROGRESS) {
             self.peer = Some(Peer::new(sock, false));
@@ -1289,7 +1409,8 @@ impl Daemon {
                 continue;
             }
             // Старое соединение могло остаться от уснувшего ноутбука.
-            self.disconnect("подключился заново");
+            self.disconnect("подключился заново", true);
+            tune(sock.as_raw_fd());
             self.peer = Some(Peer::new(sock, true));
             self.greet();
         }
@@ -1375,6 +1496,17 @@ impl Daemon {
                 self.peer.as_mut().unwrap().synced = None;
                 self.save();
             }
+            CONTENT => {
+                let folder = r.u16()? as usize;
+                let ver = [r.u32()?, r.u32()?];
+                let path = r.text()?;
+                let root = self.peer.as_ref().unwrap().map.get(folder).copied().flatten();
+                if let Some(root) = root.filter(|_| fits(path)) {
+                    let id = self.ix.intern_path(root, path);
+                    let _ = self.content(id, ver, r.0);
+                    self.dir_cache = None;
+                }
+            }
             SYNCED => self.peer.as_mut().unwrap().synced = Some(r.u64()?),
             REQUEST => {
                 let token = r.u32()?;
@@ -1415,10 +1547,12 @@ impl Daemon {
         let Some(mut p) = self.peer.take_if(|p| p.hello) else { return };
         while p.queued() < OUT_HIGH && (p.cursor < p.end || !self.changed.is_empty()) {
             let (mut cursor, end, full, acked) = (p.cursor, p.end, p.full, p.acked);
+            let (mut push, mut budget) = (vec![], p.push);
             p.frame(ENTRIES, |b| {
                 let start = b.len();
                 while b.len() - start < 64 << 10 {
-                    let id = if cursor < end {
+                    let first = cursor < end;
+                    let id = if first {
                         cursor += 1;
                         cursor as u32 - 1
                     } else if let Some(id) = self.changed.pop_front() {
@@ -1429,15 +1563,24 @@ impl Daemon {
                     let e = &self.ix.e[id as usize];
                     if (e.state == LIVE || e.state == DEAD) && (full || e.seq > acked) {
                         self.ix.encode(b, id);
+                        if !(first && full) && e.state == LIVE && e.kind == FILE && e.size <= BLOCK as u64 && e.size + PUSH / BATCH as u64 <= budget {
+                            // Больше BATCH файлов получатель без запроса не примет.
+                            budget -= e.size + PUSH / BATCH as u64;
+                            push.push(id);
+                        }
                     }
                 }
             });
-            p.cursor = cursor;
+            (p.cursor, p.push) = (cursor, budget);
+            for id in push {
+                self.push(&mut p, id);
+            }
         }
         if p.cursor >= p.end && self.changed.is_empty() && self.sent_seq != self.ix.seq + 1 {
             self.sent_seq = self.ix.seq + 1;
             let seq = self.ix.seq;
             p.frame(SYNCED, |b| b.extend(seq.to_le_bytes()));
+            p.push = PUSH;
         }
         // Совпавшие блоки ничего не добавляют в буфер, поэтому прочитанное ограничено отдельно.
         let mut budget = 32 << 20;
@@ -1453,6 +1596,26 @@ impl Daemon {
         }
         self.dir_cache = None;
         self.peer = Some(p);
+    }
+
+    /// Содержимое без запроса; не вышло — его запросят.
+    fn push(&mut self, p: &mut Peer, id: u32) {
+        let mut buf = vec![0; self.ix.e[id as usize].size as usize];
+        let read = self.open_file(id).and_then(|f| {
+            let n = sys::pread(f.0, &mut buf, 0)?;
+            Ok(n == buf.len() && sys::fstat(f.0)? == self.ix.meta(id))
+        });
+        if !read.unwrap_or(false) {
+            return;
+        }
+        let ver = self.ix.e[id as usize].ver;
+        p.frame(CONTENT, |b| {
+            b.extend((self.ix.root(id) as u16).to_le_bytes());
+            b.extend(ver[0].to_le_bytes());
+            b.extend(ver[1].to_le_bytes());
+            put_text(b, &self.ix.path(id));
+            b.extend(&buf);
+        });
     }
 
     /// Шлёт очередные блоки файла; `true`, когда он кончился.
@@ -1605,7 +1768,7 @@ impl Daemon {
             if now >= tick {
                 tick = now + TICK;
                 if self.load_rules() {
-                    self.disconnect("новые правила");
+                    self.disconnect("новые правила", false);
                 }
                 self.retry_failed();
             }
@@ -1635,7 +1798,7 @@ impl Daemon {
             if self.peer.as_ref().is_some_and(|p| p.connected && p.head < p.out.len())
                 && let Err(e) = self.send()
             {
-                self.disconnect(&e.to_string());
+                self.disconnect(&e.to_string(), true);
             }
 
             let mut due = tick.min(rescan).min(cleanup);
@@ -1693,8 +1856,9 @@ impl Daemon {
                     }
                 };
                 if let Err(e) = r {
-                    self.disconnect(&e.to_string());
-                    dial = Instant::now() + RECONNECT;
+                    let worked = self.peer.as_ref().is_some_and(|p| p.hello);
+                    self.disconnect(&e.to_string(), true);
+                    dial = Instant::now() + if worked { Duration::from_secs(1) } else { RECONNECT };
                 }
             }
             if fds[2].revents != 0 {

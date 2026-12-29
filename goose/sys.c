@@ -167,9 +167,23 @@ int64_t ms_accept(int32_t l, uint32_t *ip) {
     *ip = a.sin_addr.s_addr;
     return fd;
 }
+#ifndef TCP_RTO_MAX_MS
+#define TCP_RTO_MAX_MS 44
+#endif
+void ms_tune(int32_t fd) {
+    int opts[][3] = { { IPPROTO_TCP, TCP_NODELAY, 1 }, { SOL_SOCKET, SO_KEEPALIVE, 1 }, { IPPROTO_TCP, TCP_KEEPIDLE, 60 },
+                      { IPPROTO_TCP, TCP_KEEPINTVL, 15 }, { IPPROTO_TCP, TCP_KEEPCNT, 4 }, { IPPROTO_TCP, TCP_USER_TIMEOUT, 300000 },
+                      { IPPROTO_TCP, TCP_NOTSENT_LOWAT, 128 << 10 },
+                      // Иначе после пропажи сети следующая попытка будет через столько же, сколько её не было.
+                      { IPPROTO_TCP, TCP_RTO_MAX_MS, 2000 } };
+    for (size_t i = 0; i < sizeof opts / sizeof *opts; i++) setsockopt(fd, opts[i][0], opts[i][1], &opts[i][2], sizeof(int));
+    // cubic принимает потери и дрожь задержки за затор. Без модуля tcp_bbr останется он.
+    setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, "bbr", 3);
+}
 int64_t ms_connect(uint32_t ip, int32_t port) {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     struct sockaddr_in a = addr(ip, port);
+    ms_tune(fd);
     if (connect(fd, (void *)&a, sizeof a) == 0 || errno == EINPROGRESS) return fd;
     int e = errno;
     close(fd);
@@ -180,11 +194,6 @@ int64_t ms_sock_error(int32_t fd) {
     socklen_t n = sizeof e;
     getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &n);
     return -e;
-}
-void ms_tune(int32_t fd) {
-    int opts[][3] = { { IPPROTO_TCP, TCP_NODELAY, 1 }, { SOL_SOCKET, SO_KEEPALIVE, 1 }, { IPPROTO_TCP, TCP_KEEPIDLE, 60 },
-                      { IPPROTO_TCP, TCP_KEEPINTVL, 15 }, { IPPROTO_TCP, TCP_KEEPCNT, 4 }, { IPPROTO_TCP, TCP_USER_TIMEOUT, 60000 } };
-    for (int i = 0; i < 6; i++) setsockopt(fd, opts[i][0], opts[i][1], &opts[i][2], sizeof(int));
 }
 int64_t ms_recv(int32_t fd, S b) { return R(recv(fd, b.data, b.len, 0)); }
 int64_t ms_send(int32_t fd, S b) { return R(send(fd, b.data, b.len, MSG_NOSIGNAL)); }

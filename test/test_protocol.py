@@ -8,7 +8,7 @@ import pytest
 
 from conftest import BIN, Node, until
 
-HELLO, ENTRIES, SYNCED, REQUEST, DATA, END = range(1, 7)
+HELLO, ENTRIES, SYNCED, REQUEST, DATA, END, CONTENT = range(1, 8)
 SEC = 1_000_000_000
 LIVE, DEAD, FILE = 1, 2, 1
 
@@ -22,7 +22,7 @@ class Peer:
         self.sock = until(lambda: self.dial(port), "порт")
         self.buf = b""
         self.sock.settimeout(10)
-        self.send(HELLO, text(b"mini-sync 1") + text(b"bbb") + struct.pack("<QQQ", 7, 0, 0) + text(b"work"))
+        self.send(HELLO, text(b"mini-sync 2") + text(b"bbb") + struct.pack("<QQQ", 7, 0, 0) + text(b"work"))
         assert self.next()[0] == HELLO
 
     @staticmethod
@@ -57,6 +57,9 @@ class Peer:
 
     def synced(self):
         self.send(SYNCED, struct.pack("<Q", 1))
+
+    def content(self, path, ver, body):
+        self.send(CONTENT, struct.pack("<HII", 0, 0, ver) + text(path) + body)
 
     def token(self):
         return struct.unpack("<I", self.next(REQUEST)[1][:4])[0]
@@ -141,3 +144,68 @@ def test_deleted_before_it_arrived(node):
     until(lambda: "need=1 " in node.ctl("status"))
     p.file(b"f", 0, 6 * SEC + 1, 10, DEAD)
     until(lambda: "need=0 " in node.ctl("status"), timeout=5)
+
+
+def test_interrupted_file_is_continued(node):
+    node.start()
+    p = Peer(node.port)
+    block, body = 128 << 10, os.urandom(300_000)
+    p.file(b"f", len(body), 5 * SEC + 1, 9)
+    t = p.token()
+    p.data(t, 0, body[:block])
+    p.data(t, block, body[block:2 * block])
+    p.sock.close()
+    until(lambda: "peer=offline" in node.ctl("status"))
+    p = Peer(node.port)
+    p.file(b"f", len(body), 5 * SEC + 1, 9)
+    t, = struct.unpack("<I", (ask := p.next(REQUEST)[1])[:4])
+    assert len(ask) == 4 + 2 + 8 + 2 + 1 + 3 * 8
+    p.data(t, 2 * block, body[2 * block:])
+    p.end(t)
+    until(lambda: (node.dir / "f").exists())
+    assert (node.dir / "f").read_bytes() == body
+    assert sorted(x.name for x in node.dir.iterdir()) == [".stfolder", ".stignore", "f"]
+
+
+def test_received_is_placed_on_disconnect(node):
+    node.start()
+    p = Peer(node.port)
+    for name in (b"a", b"b", b"c"):
+        p.file(name, 1, 5 * SEC + 1, 9)
+    a, b, c = p.token(), p.token(), p.token()
+    p.data(a, 0, b"1")
+    p.end(a)
+    p.sock.close()
+    until(lambda: "peer=offline" in node.ctl("status"))
+    assert sorted(x.name for x in node.dir.iterdir()) == [".stfolder", ".stignore", "a"]
+
+
+def test_content_without_request(node):
+    (node.dir / "touched").write_bytes(b"same")
+    node.start()
+    p = Peer(node.port)
+    p.entry(b"r/.git/object", 1, 5 * SEC + 1, 9)
+    p.entry(b"r/.git/ref", 3, 5 * SEC + 1, 9)
+    p.content(b"r/.git/ref", 9, b"new")
+    p.entry(b"r/code", 3, 5 * SEC + 1, 9)
+    p.content(b"r/code", 8, b"old")
+    p.content(b"r/code", 9, b"new")
+    p.entry(b"touched", 4, 4_000_000_000 * SEC + 1, 9)
+    p.content(b"touched", 9, b"same")
+    p.synced()
+    t = p.token()
+    # Большой файл впереди не задерживает обычные, но ссылка git ждёт свой объект.
+    until(lambda: (node.dir / "r/code").exists())
+    assert ((node.dir / "r/code").read_bytes(), (node.dir / "r/.git/ref").exists()) == (b"new", False)
+    p.data(t, 0, b"1")
+    p.end(t)
+    until(lambda: (node.dir / "r/.git/ref").exists())
+    assert (node.dir / "r/.git/ref").read_bytes() == b"new"
+    assert (node.dir / "touched").stat().st_mtime_ns == 4_000_000_000 * SEC + 1
+    assert node.archived() == []
+    assert sorted(x.name for x in node.dir.iterdir()) == [".stfolder", ".stignore", "r", "touched"]
+
+    (node.dir / "mine").write_bytes(b"here")
+    while (got := p.next(CONTENT)[1])[10:16] != text(b"mine"):
+        pass
+    assert got[16:] == b"here"

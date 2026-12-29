@@ -7,8 +7,11 @@ import index;
 import scan;
 import pull;
 
-const OUT_HIGH = 1 << 20;
+// Очередь на отправку держится короткой, чтобы правка не ждала большой файл.
+const OUT_HIGH = 256 << 10;
 const CHUNK = 256 << 10;
+// Сколько мелкого содержимого уходит вслед за объявлением, не дожидаясь запроса: на далёкой связи он стоит дороже.
+const PUSH = 256 << 10;
 
 const HELLO: u8 = 1;
 const ENTRIES: u8 = 2;
@@ -16,7 +19,8 @@ const SYNCED: u8 = 3;
 const REQUEST: u8 = 4;
 const DATA: u8 = 5;
 const END: u8 = 6;
-const PROTOCOL = "mini-sync 1";
+const CONTENT: u8 = 7;
+const PROTOCOL = "mini-sync 2";
 
 struct Peer {
     fd: i32 = -1,
@@ -44,6 +48,7 @@ var serves: Serve[>..];
 var serve_head = 0;
 var serve_hashes: u64[>..];
 var budget = 0;
+var push_left = 0;
 
 fn frame(kind: u8) -> i64 {
     let at = outb.len;
@@ -56,7 +61,6 @@ fn queued() -> i64 { outb.len - out_head }
 
 fn greet() {
     peer.connected = true;
-    ms_tune(peer.fd);
     let at = frame(HELLO);
     put_text(outb, PROTOCOL);
     put_text(outb, cfg.name);
@@ -67,7 +71,9 @@ fn greet() {
     end_frame(at);
 }
 
-fn disconnect(e: i64) {
+// keep: принятое ещё годится.
+fn disconnect(e: i64, keep: bool) {
+    if !keep { drop_partial(); }
     if peer.fd < 0 { return; }
     if greeted {
         var why: u8[>..] = [];
@@ -85,7 +91,8 @@ fn disconnect(e: i64) {
     clear_serves();
     changed.clear();
     changed_head = 0;
-    reset_needs();
+    reset_needs(keep);
+    save();
 }
 
 fn clear_serves() {
@@ -142,6 +149,7 @@ fn on_hello(c: Cur&) -> i64 {
     changed.clear();
     changed_head = 0;
     peer.sent_seq = 0;
+    push_left = PUSH;
     greeted = true;
     say("пир подключён");
     if bloated() { compact_all(peer.acked); }
@@ -194,6 +202,13 @@ fn message(kind: u8, c: Cur&) -> i64 {
             peer.has_synced = true;
         },
         REQUEST => { on_request(c); },
+        CONTENT => {
+            let f = folder_here(get16(c));
+            let v0 = get32(c);
+            let v1 = get32(c);
+            let p = get_text(c);
+            if !c.bad && f >= 0 && fits(p) { on_content(intern_path(f as! u32, p), v0, v1, get(c, left(c))); }
+        },
         DATA, END => {
             let n: i64 = get32(c);
             if n >= needs.len { return E_TORN; }
@@ -215,25 +230,56 @@ fn message(kind: u8, c: Cur&) -> i64 {
     return if c.bad { E_TORN } else { 0 };
 }
 
-fn feed_entry(id: i64) {
+fn feed_entry(id: i64) -> bool {
     let e .= ents[id];
-    if (e.state == LIVE || e.state == DEAD) && (peer.full || e.seq > peer.acked) { encode(outb, id as! u32); }
+    if e.state != LIVE && e.state != DEAD || !peer.full && e.seq <= peer.acked { return false; }
+    encode(outb, id as! u32);
+    return true;
+}
+
+// Содержимое без запроса; не вышло — его запросят.
+fn push(id: u32) {
+    let fd = open_same(id);
+    if fd < 0 { return; }
+    defer ms_close(fd as! i32);
+    let e .= ents[id];
+    let at = frame(CONTENT);
+    put16(outb, root_of(id) as! u16);
+    put32(outb, e.ver[0]);
+    put32(outb, e.ver[1]);
+    put_text(outb, path_of(id));
+    let body = outb.len;
+    let size = e.size as! i64;
+    outb.resize(body + size, 0);
+    var m = Meta { .. };
+    let same = ms_pread(fd as! i32, outb[body..], 0) == size && ms_fstat(fd as! i32, m) == 0 && m == meta_of(id);
+    if same { end_frame(at); } else { outb.resize(at); }
 }
 
 // Наполняет исходящий буфер: сначала индекс, затем файлы по запросам.
 fn feed() {
     while queued() < OUT_HIGH && (peer.cursor < peer.end || changed_head < changed.len) {
+        var pushed: u32[>..] = [];
         let at = frame(ENTRIES);
         while outb.len - at < 64 << 10 && (peer.cursor < peer.end || changed_head < changed.len) {
-            if peer.cursor < peer.end {
-                feed_entry(peer.cursor);
+            let first = peer.cursor < peer.end;
+            var id = peer.cursor;
+            if first {
                 peer.cursor += 1;
             } else {
-                feed_entry(changed[changed_head]);
+                id = changed[changed_head];
                 changed_head += 1;
             }
+            if !feed_entry(id) || first && peer.full { continue; }
+            let e .= ents[id];
+            // Больше BATCH файлов получатель без запроса не примет.
+            let cost = e.size as! i64 + PUSH / BATCH;
+            if e.state != LIVE || e.kind != FILE || e.size > BLOCK || cost > push_left { continue; }
+            push_left -= cost;
+            pushed.push(id as! u32);
         }
         end_frame(at);
+        for id in pushed { push(id); }
     }
     if peer.cursor >= peer.end && changed_head == changed.len {
         changed.clear();
@@ -243,6 +289,7 @@ fn feed() {
             let at = frame(SYNCED);
             put64(outb, last_seq);
             end_frame(at);
+            push_left = PUSH;
         }
     }
     // Совпавшие блоки ничего не добавляют в буфер, поэтому прочитанное ограничено отдельно.

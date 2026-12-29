@@ -225,6 +225,7 @@ static void dial(void) {
     struct sockaddr_in a = peer_addr();
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return;
+    tune(fd);
     if (connect(fd, (void *)&a, sizeof a) < 0 && errno != EINPROGRESS) close(fd);
     else peer.fd = fd;
 }
@@ -246,7 +247,8 @@ static void accept_peer(int listener) {
             continue;
         }
         // Старое соединение могло остаться от уснувшего ноутбука.
-        disconnect(E_CLOSED);
+        disconnect(E_CLOSED, true);
+        tune(fd);
         peer.fd = fd;
         greet();
     }
@@ -267,7 +269,7 @@ static _Noreturn void run(int ctl) {
         now = mono_ms();
         if (now >= tick) {
             tick = now + TICK;
-            if (reload_rules()) disconnect(E_CLOSED);
+            if (reload_rules()) disconnect(E_CLOSED, false);
             retry_failed();
         }
         if (now >= next_scan || rescan) {
@@ -293,7 +295,7 @@ static _Noreturn void run(int ctl) {
         }
         if (peer.connected && queued()) {
             i64 e = send_all();
-            if (e < 0) disconnect(e);
+            if (e < 0) disconnect(e, true);
         }
 
         i64 due = min(min(tick, next_scan), cleanup);
@@ -324,8 +326,8 @@ static _Noreturn void run(int ctl) {
         if (fds[3].revents) {
             i64 e = on_socket(fds[3].revents);
             if (e < 0) {
-                disconnect(e);
-                next_dial = mono_ms() + RECONNECT;
+                next_dial = mono_ms() + (greeted ? 1000 : RECONNECT);
+                disconnect(e, true);
             }
         }
         if (fds[2].revents) accept_peer(listener);

@@ -1,8 +1,6 @@
 // Приём: что взять у пира и как поставить на место, не потеряв здешнее.
 #include "ms.h"
 
-// Файлов в одной пачке записи; каждый держит дескриптор, а их обычно не больше 1024.
-#define BATCH 512
 // С какого размера пачки один syncfs выгоднее отдельных fsync: на btrfs они не складываются.
 #define SYNCFS_FROM 32
 
@@ -19,6 +17,8 @@ static u32 asked;
 static u64 asked_bytes, ready_bytes;
 static Temp temp = { .fd = -1 }, *ready;
 static u32 nready;
+static bool pushed; // пришло без запроса, большой файл впереди него не задержит
+static struct { u32 id; int fd; char name[48]; } partial = { .fd = -1 }; // файл, недокачанный до обрыва
 static u8 scratch[BLOCK];
 
 void init_pull(void) {
@@ -191,7 +191,26 @@ static void drop_temp(void) {
     temp.fd = -1;
 }
 
-void reset_needs(void) {
+void drop_partial(void) {
+    if (partial.fd < 0) return;
+    close(partial.fd);
+    partial.fd = -1;
+    int dir = parent_dir(partial.id, false);
+    if (dir >= 0) unlinkat(dir, partial.name, 0);
+}
+
+static void commit(void);
+
+void reset_needs(bool keep) {
+    if (keep) commit();
+    if (keep && temp.fd >= 0 && needs[temp.need].st == ASKED && needs[temp.need].m.size > BLOCK) {
+        const Need *d = &needs[temp.need];
+        drop_partial();
+        partial.id = d->id;
+        partial.fd = temp.fd;
+        strcpy(partial.name, temp_name(d));
+        temp.fd = -1;
+    }
     for (u32 i = 0; i < nready; i++) discard(ready[i]);
     drop_temp();
     for (u32 i = 0; i < nneeds; i++) ents[needs[i].id].need = 0;
@@ -347,16 +366,20 @@ i64 open_same(u32 id) {
 }
 
 // Дописывает в out хеши блоков файла; при ошибке out остаётся как был.
+static bool hash_blocks(int fd, u64 size, Buf *out) {
+    size_t was = out->len;
+    i64 n = 0;
+    for (u64 off = 0; off < size && n >= 0; off += BLOCK)
+        if ((n = pread_all(fd, scratch, BLOCK, off)) >= 0) put64(out, xxh64(scratch, n, 0));
+    if (n < 0) out->len = was;
+    return n >= 0;
+}
 static bool hash_file(u32 id, Buf *out) {
     int fd = open_same(id);
     if (fd < 0) return false;
-    size_t was = out->len;
-    i64 n = 0;
-    for (u64 off = 0; off < ents[id].size && n >= 0; off += BLOCK)
-        if ((n = pread_all(fd, scratch, BLOCK, off)) >= 0) put64(out, xxh64(scratch, n, 0));
+    bool ok = hash_blocks(fd, ents[id].size, out);
     close(fd);
-    if (n < 0) out->len = was;
-    return n >= 0;
+    return ok;
 }
 
 static void ask(Need *d) {
@@ -370,7 +393,8 @@ static void ask(Need *d) {
     put32(&outb, d->ver[1]);
     put_text(&outb, path, len);
     d->src = NIL;
-    if (src != NIL) {
+    d->resume = partial.fd >= 0 && partial.id == d->id && hash_blocks(partial.fd, d->m.size, &outb);
+    if (!d->resume && src != NIL) {
         u64 size = ents[src].size;
         if ((size == d->m.size || min(size, d->m.size) > BLOCK) && hash_file(src, &outb)) d->src = src;
     }
@@ -412,6 +436,13 @@ static i64 make_temp(Need *d) {
     int dir = parent_dir(d->id, true);
     if (dir < 0) return dir;
     const char *name = temp_name(d);
+    if (d->resume) {
+        d->resume = false;
+        if (partial.fd < 0) return E_CHANGED;
+        temp = (Temp){ d - needs, partial.fd };
+        partial.fd = -1;
+        return renameat(dir, partial.name, dir, name) < 0 ? -errno : R(ftruncate(temp.fd, d->m.size));
+    }
     unlinkat(dir, name, 0);
     int fd = R(openat(dir, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     if (fd < 0) return fd;
@@ -430,13 +461,7 @@ void on_data(u32 n, i64 off, const u8 *p, size_t len) {
     drop_temp();
 }
 
-static i64 end_file(Need *d, bool ok) {
-    if (!ok) return E_PEER;
-    if (temp.fd < 0) {
-        if (d->src == d->id && ents[d->id].size == d->m.size) return restamp(d);
-        i64 r = make_temp(d);
-        if (r) return r;
-    }
+static i64 arrived(Need *d) {
     i64 r = set_meta(temp.fd, d->m);
     if (r) return r;
     // Запись начинается сразу, чтобы fsync пачки не ждал каждый файл отдельно.
@@ -446,6 +471,16 @@ static i64 end_file(Need *d, bool ok) {
     ready[nready++] = temp;
     temp.fd = -1;
     return 0;
+}
+
+static i64 end_file(Need *d, bool ok) {
+    if (!ok) return E_PEER;
+    if (temp.fd < 0) {
+        if (d->src == d->id && ents[d->id].size == d->m.size) return restamp(d);
+        i64 r = make_temp(d);
+        if (r) return r;
+    }
+    return arrived(d);
 }
 
 void on_end(u32 n, bool ok) {
@@ -461,12 +496,62 @@ void on_end(u32 n, bool ok) {
     drop_temp();
 }
 
+static bool holds(u32 id, const u8 *p, size_t len) {
+    int fd = open_same(id);
+    if (fd < 0) return false;
+    bool same = pread_all(fd, scratch, len, 0) == (i64)len && !memcmp(scratch, p, len);
+    close(fd);
+    return same;
+}
+
+// Содержимое, пришедшее без запроса. Что не подошло, запросит pull.
+void on_content(u32 id, u32 v0, u32 v1, const u8 *p, size_t len) {
+    Entry *e = &ents[id];
+    if (!e->need) return;
+    Need *d = &needs[e->need - 1];
+    if (d->st != IDLE || d->dead || d->ver[0] != v0 || d->ver[1] != v1 || d->m.kind != K_FILE || d->m.size != len || len > BLOCK) return;
+    if (nready >= BATCH || folders[root_of(id)].stopped) return;
+    if (e->state == LIVE && e->kind == K_FILE && e->size == len) {
+        if (e->mtime == d->m.mtime) return;
+        if (holds(id, p, len)) {
+            restamp(d);
+            drop_dir();
+            return;
+        }
+    }
+    Temp other = temp; // большой файл мог ещё не кончиться
+    temp.fd = -1;
+    i64 r = make_temp(d);
+    if (!r) r = pwrite_all(temp.fd, p, len, 0);
+    if (!r) r = arrived(d);
+    if (!r) pushed = true;
+    drop_temp();
+    temp = other;
+    drop_dir();
+}
+
+// Ставит принятое на место; внутри git — только то, перед чем уже ничего не ждут.
 static void commit(void) {
-    // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
-    bool all = nready >= SYNCFS_FROM && !syncfs(ready[0].fd);
-    i64 synced[nready + 1];
-    for (u32 i = 0; i < nready; i++) synced[i] = all ? 0 : R(fsync(ready[i].fd));
+    if (!nready) return;
+    pushed = false;
+    u32 first = 0, n = 0, nrest = 0;
+    while (first < nneeds && (needs[first].dead || needs[first].st != IDLE && needs[first].st != ASKED && needs[first].st != BROKEN)) first++;
+    Temp rest[nready];
+    ready_bytes = 0;
     for (u32 i = 0; i < nready; i++) {
+        const Need *d = &needs[ready[i].need];
+        if (ready[i].need < first || !in_git(d->id)) {
+            ready[n++] = ready[i];
+        } else {
+            rest[nrest++] = ready[i];
+            ready_bytes += d->m.size;
+        }
+    }
+    // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
+    bool all = n >= SYNCFS_FROM && !syncfs(ready[0].fd);
+    i64 synced[n + 1];
+    for (u32 i = 0; i < n; i++) synced[i] = all ? 0 : R(fsync(ready[i].fd));
+    for (u32 i = 0; i < n; i++) {
         Need *d = &needs[ready[i].need];
         if (d->st != READY || synced[i] < 0) {
             discard(ready[i]);
@@ -477,8 +562,8 @@ static void commit(void) {
         i64 r = place_or_drop(d);
         if (r < 0) fail(d, r);
     }
-    nready = 0;
-    ready_bytes = 0;
+    memcpy(ready, rest, nrest * sizeof *rest);
+    nready = nrest;
 }
 
 static i64 delete(Need *d) {
@@ -523,8 +608,9 @@ static bool pull_all(void) {
         i64 r = start(d);
         if (r < 0) fail(d, r);
     }
-    if (!asked || nready >= BATCH || ready_bytes > 64 << 20) commit();
+    if (!asked || pushed || nready >= BATCH || ready_bytes > 64 << 20) commit();
     if (asked || next_need < nneeds) return false;
+    drop_partial();
     // Дети идут после родителей, удалять надо наоборот; и только когда с удаляемых всё скопировано.
     while (ndels) {
         Need *d = &needs[dels[--ndels]];

@@ -4,9 +4,15 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 
-#define OUT_HIGH (1 << 20)
+// Очередь на отправку держится короткой, чтобы правка не ждала большой файл.
+#define OUT_HIGH (256 << 10)
 #define CHUNK (256 << 10)
-#define PROTOCOL "mini-sync 1"
+#define PROTOCOL "mini-sync 2"
+// Сколько мелкого содержимого уходит вслед за объявлением, не дожидаясь запроса: на далёкой связи он стоит дороже.
+#define PUSH (256 << 10)
+#ifndef TCP_RTO_MAX_MS
+#define TCP_RTO_MAX_MS 44
+#endif
 
 typedef struct { u32 token, id; int fd; Meta m; size_t hashes; u64 count, off; } Serve;
 
@@ -22,6 +28,8 @@ static Serve *serves;
 static size_t serve_head, nserves;
 static Buf serve_hashes;
 static i64 budget;
+static u64 push_left;
+static u8 block[BLOCK];
 
 void init_net(void) {
     inb = reserve(1ull << 30);
@@ -44,11 +52,19 @@ static bool index_left(void) { return peer.cursor < peer.end || changed_head < n
 bool more_to_send(void) { return serve_head < nserves || index_left(); }
 bool all_sent(void) { return peer.has_synced && !index_left() && !outb.len; }
 
+void tune(int fd) {
+    int opts[][3] = { { IPPROTO_TCP, TCP_NODELAY, 1 }, { SOL_SOCKET, SO_KEEPALIVE, 1 }, { IPPROTO_TCP, TCP_KEEPIDLE, 60 },
+                      { IPPROTO_TCP, TCP_KEEPINTVL, 15 }, { IPPROTO_TCP, TCP_KEEPCNT, 4 }, { IPPROTO_TCP, TCP_USER_TIMEOUT, 300000 },
+                      { IPPROTO_TCP, TCP_NOTSENT_LOWAT, 128 << 10 },
+                      // Иначе после пропажи сети следующая попытка будет через столько же, сколько её не было.
+                      { IPPROTO_TCP, TCP_RTO_MAX_MS, 2000 } };
+    for (size_t i = 0; i < sizeof opts / sizeof *opts; i++) setsockopt(fd, opts[i][0], opts[i][1], &opts[i][2], sizeof(int));
+    // cubic принимает потери и дрожь задержки за затор. Без модуля tcp_bbr останется он.
+    setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, "bbr", 3);
+}
+
 void greet(void) {
     peer.connected = true;
-    int opts[][3] = { { IPPROTO_TCP, TCP_NODELAY, 1 }, { SOL_SOCKET, SO_KEEPALIVE, 1 }, { IPPROTO_TCP, TCP_KEEPIDLE, 60 },
-                      { IPPROTO_TCP, TCP_KEEPINTVL, 15 }, { IPPROTO_TCP, TCP_KEEPCNT, 4 }, { IPPROTO_TCP, TCP_USER_TIMEOUT, 60000 } };
-    for (int i = 0; i < 6; i++) setsockopt(peer.fd, opts[i][0], opts[i][1], &opts[i][2], sizeof(int));
     size_t at = frame(HELLO);
     put_text(&outb, PROTOCOL, strlen(PROTOCOL));
     put_text(&outb, cfg.name, strlen(cfg.name));
@@ -69,7 +85,8 @@ static void clear_changed(void) {
     changed_head = nchanged = 0;
 }
 
-void disconnect(i64 e) {
+void disconnect(i64 e, bool keep) {
+    if (!keep) drop_partial();
     if (peer.fd < 0) return;
     if (greeted) fprintf(stderr, "пир отключился: %s\n", reason(e));
     close(peer.fd);
@@ -84,7 +101,8 @@ void disconnect(i64 e) {
     out_head = 0;
     clear_serves();
     clear_changed();
-    reset_needs();
+    reset_needs(keep);
+    save();
 }
 
 static bool take_text(Cur *c, const char *want) {
@@ -111,6 +129,7 @@ static i64 on_hello(Cur *c) {
     peer.end = nents;
     clear_changed();
     peer.sent_seq = 0;
+    push_left = PUSH;
     greeted = true;
     fprintf(stderr, "пир подключён\n");
     if (bloated()) compact(peer.acked);
@@ -158,6 +177,14 @@ static i64 message(u8 kind, Cur *c) {
         peer.has_synced = true;
         break;
     case REQUEST: on_request(c); break;
+    case CONTENT: {
+        int f = folder_here(get16(c));
+        u32 v0 = get32(c), v1 = get32(c);
+        size_t len = get16(c);
+        const char *path = (char *)get(c, len);
+        if (!c->bad && f >= 0 && fits(path, len)) on_content(intern_path(f, path, len), v0, v1, c->p, left(c));
+        break;
+    }
     case DATA:
     case END: {
         u32 n = get32(c);
@@ -203,9 +230,30 @@ i64 receive_all(void) {
     return end;
 }
 
-static void feed_entry(u32 id) {
+static bool feed_entry(u32 id) {
     Entry *e = &ents[id];
-    if ((e->state == LIVE || e->state == DEAD) && (peer.full || e->seq > peer.acked)) encode(&outb, id);
+    if (e->state != LIVE && e->state != DEAD || !peer.full && e->seq <= peer.acked) return false;
+    encode(&outb, id);
+    return true;
+}
+
+// Содержимое без запроса; не вышло — его запросят.
+static void push(u32 id) {
+    int fd = open_same(id);
+    if (fd < 0) return;
+    Entry *e = &ents[id];
+    Meta m;
+    if (pread_all(fd, block, e->size, 0) == (i64)e->size && !stat_fd(fd, &m) && same_meta(m, meta_of(id))) {
+        char path[PATH];
+        size_t len = path_of(id, path), at = frame(CONTENT);
+        put16(&outb, root_of(id));
+        put32(&outb, e->ver[0]);
+        put32(&outb, e->ver[1]);
+        put_text(&outb, path, len);
+        put(&outb, block, e->size);
+        end_frame(at);
+    }
+    close(fd);
 }
 
 // Шлёт очередные блоки файла: 1 — кончился, 0 — буфер полон, меньше нуля — ошибка.
@@ -216,7 +264,6 @@ static i64 serve(Serve *s) {
         if (fd < 0) return fd;
         s->fd = fd;
     }
-    static u8 block[BLOCK];
     while (s->off < s->m.size) {
         if (queued() >= OUT_HIGH || budget <= 0) return 0;
         size_t n = min(s->m.size - s->off, (u64)BLOCK);
@@ -244,9 +291,21 @@ static i64 serve(Serve *s) {
 // Наполняет исходящий буфер: сначала индекс, затем файлы по запросам.
 void feed(void) {
     while (queued() < OUT_HIGH && index_left()) {
+        // Больше BATCH файлов получатель без запроса не примет.
+        u32 pushed[BATCH], n = 0;
         size_t at = frame(ENTRIES);
-        while (outb.len - at < 64 << 10 && index_left()) feed_entry(peer.cursor < peer.end ? peer.cursor++ : changed[changed_head++]);
+        while (outb.len - at < 64 << 10 && index_left()) {
+            bool first = peer.cursor < peer.end;
+            u32 id = first ? peer.cursor++ : changed[changed_head++];
+            if (!feed_entry(id) || first && peer.full) continue;
+            Entry *e = &ents[id];
+            u64 cost = e->size + PUSH / BATCH;
+            if (e->state != LIVE || e->kind != K_FILE || e->size > BLOCK || cost > push_left) continue;
+            push_left -= cost;
+            pushed[n++] = id;
+        }
         end_frame(at);
+        for (u32 i = 0; i < n; i++) push(pushed[i]);
     }
     if (!index_left()) {
         clear_changed();
@@ -255,6 +314,7 @@ void feed(void) {
             size_t at = frame(SYNCED);
             put64(&outb, last_seq);
             end_frame(at);
+            push_left = PUSH;
         }
     }
     // Совпавшие блоки ничего не добавляют в буфер, поэтому прочитанное ограничено отдельно.

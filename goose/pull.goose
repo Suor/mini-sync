@@ -32,8 +32,11 @@ struct Need {
     st: u8 = IDLE,
     err: i64 = 0,
     src: u32 = NIL, // откуда взять совпавшие блоки: старая копия или файл, который пир переименовал
+    resume: bool = false, // блоки берутся из partial
 }
 struct Temp { need: i64, fd: i32 }
+// Файл, недокачанный до обрыва.
+struct Partial { id: u32 = NIL, fd: i32 = -1, name: u8[>..] = [] }
 struct Gone { size: u64, mtime: i64 }
 fn hash(g: Gone) -> u64 { hash_combine(hash(g.size), hash(g.mtime)) }
 
@@ -53,6 +56,8 @@ var asked_bytes = 0;
 var temp = Temp { need: -1, fd: -1 };
 var ready: Temp[>..];
 var ready_bytes = 0;
+var pushed_in = false; // пришло без запроса, большой файл впереди него не задержит
+var partial = Partial { .. };
 var scratch: u8[BLOCK] = [0; BLOCK];
 
 fn target(n: Need&) -> const u8[:] { targets[n.target..n.target + n.target_len] }
@@ -160,7 +165,21 @@ fn retry_failed() {
     }
 }
 
-fn reset_needs() {
+fn drop_partial() {
+    if partial.fd < 0 { return; }
+    ms_close(partial.fd);
+    partial.fd = -1;
+    let dir = parent_dir(partial.id, false);
+    if dir >= 0 { ms_unlink(dir as! i32, partial.name); }
+}
+
+fn reset_needs(keep: bool) {
+    if keep { commit(); }
+    if keep && temp.fd >= 0 && needs[temp.need].st == ASKED && needs[temp.need].m.size > BLOCK {
+        drop_partial();
+        partial = Partial { id: needs[temp.need].id, fd: temp.fd, name: temp_name(temp.need) };
+        temp = Temp { need: -1, fd: -1 };
+    }
     for t in ready { discard(t); }
     if temp.fd >= 0 { discard(temp); }
     for &n in needs { ents[n.id].need = 0; }
@@ -381,10 +400,13 @@ fn hash_file(id: u32, out: u64[>..]&) -> bool {
     let fd = open_same(id);
     if fd < 0 { return false; }
     defer ms_close(fd as! i32);
-    let size = ents[id].size as! i64;
+    return hash_blocks(fd as! i32, ents[id].size as! i64, out);
+}
+
+fn hash_blocks(fd: i32, size: i64, out: u64[>..]&) -> bool {
     var off = 0;
     while off < size {
-        let n = ms_pread(fd as! i32, scratch, off);
+        let n = ms_pread(fd, scratch, off);
         if n < 0 { return false; }
         out.push(xxh64(scratch[..n], 0));
         off += BLOCK;
@@ -404,7 +426,8 @@ fn ask(n: i64) {
     }
     var hashes: u64[>..] = [];
     d.src = NIL;
-    if src != NIL {
+    d.resume = partial.fd >= 0 && partial.id == d.id && hash_blocks(partial.fd, d.m.size as! i64, hashes);
+    if !d.resume && src != NIL {
         let size = ents[src].size;
         if (size == d.m.size || min(size, d.m.size) > BLOCK) && hash_file(src, hashes) { d.src = src; }
     }
@@ -414,7 +437,7 @@ fn ask(n: i64) {
     put32(outb, d.ver[0]);
     put32(outb, d.ver[1]);
     put_text(outb, path_of(d.id));
-    if d.src != NIL { for h in hashes { put64(outb, h); } }
+    if d.resume || d.src != NIL { for h in hashes { put64(outb, h); } }
     end_frame(at);
     d.st = ASKED;
     asked += 1;
@@ -438,6 +461,14 @@ fn make_temp(n: i64) -> i64 {
     let d .= needs[n];
     let dir = parent_dir(d.id, true);
     if dir < 0 { return dir; }
+    if d.resume {
+        d.resume = false;
+        if partial.fd < 0 { return E_CHANGED; }
+        temp = Temp { need: n, fd: partial.fd };
+        partial.fd = -1;
+        let r = ms_rename(dir as! i32, partial.name, dir as! i32, temp_name(n), 0);
+        return if r < 0 { r } else { ms_truncate(temp.fd, d.m.size as! i64) };
+    }
     ms_unlink(dir as! i32, temp_name(n));
     let fd = ms_create(dir as! i32, temp_name(n));
     if fd < 0 { return fd; }
@@ -476,6 +507,11 @@ fn on_end(n: i64, ok: bool) -> i64 {
         let r = make_temp(n);
         if r < 0 { return r; }
     }
+    return arrived(n);
+}
+
+fn arrived(n: i64) -> i64 {
+    let d .= needs[n];
     let r = ms_set_meta(temp.fd, d.m.mode, d.m.mtime);
     if r < 0 { return r; }
     // Запись начинается сразу, чтобы fsync пачки не ждал каждый файл отдельно.
@@ -487,12 +523,63 @@ fn on_end(n: i64, ok: bool) -> i64 {
     return 0;
 }
 
+fn holds(id: u32, bytes: const u8[:]) -> bool {
+    let fd = open_same(id);
+    if fd < 0 { return false; }
+    defer ms_close(fd as! i32);
+    return ms_pread(fd as! i32, scratch[..bytes.len], 0) == bytes.len && scratch[..bytes.len] == bytes;
+}
+
+// Содержимое, пришедшее без запроса. Что не подошло, запросит pull.
+fn on_content(id: u32, v0: u32, v1: u32, bytes: const u8[:]) {
+    let e .= ents[id];
+    if e.need == 0 { return; }
+    let n = e.need as i64 - 1;
+    let d .= needs[n];
+    if d.st != IDLE || d.dead || d.ver[0] != v0 || d.ver[1] != v1 || d.m.kind != FILE || d.m.size != bytes.len || bytes.len > BLOCK { return; }
+    if ready.len >= BATCH || folders[root_of(id)].stopped { return; }
+    if e.state == LIVE && e.kind == FILE && e.size == bytes.len {
+        if e.mtime == d.m.mtime { return; }
+        if holds(id, bytes) {
+            restamp(n);
+            drop_dir();
+            return;
+        }
+    }
+    let other = temp; // большой файл мог ещё не кончиться
+    temp = Temp { need: -1, fd: -1 };
+    var r = make_temp(n);
+    if r == 0 { r = min(ms_pwrite(temp.fd, bytes, 0), 0); }
+    if r == 0 { r = arrived(n); }
+    if r == 0 { pushed_in = true; }
+    drop_temp();
+    temp = other;
+    drop_dir();
+}
+
+// Ставит принятое на место; внутри git — только то, перед чем уже ничего не ждут.
 fn commit() {
+    if ready.len == 0 { return; }
+    pushed_in = false;
+    var first = 0;
+    while first < needs.len && (needs[first].dead || needs[first].st != IDLE && needs[first].st != ASKED && needs[first].st != BROKEN) { first += 1; }
+    var now: Temp[>..] = [];
+    var rest: Temp[>..] = [];
+    ready_bytes = 0;
+    for t in ready {
+        let id = needs[t.need].id;
+        if t.need < first || !in_git(id) {
+            now.push(t);
+        } else {
+            rest.push(t);
+            ready_bytes += needs[t.need].m.size as! i64;
+        }
+    }
     // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
     var synced: i64[>..] = [];
-    let all = ready.len >= SYNCFS_FROM && ms_syncfs(ready[0].fd) == 0;
-    for t in ready { synced.push(if all { 0 } else { ms_fsync(t.fd) }); }
-    for t, i in ready {
+    let all = now.len >= SYNCFS_FROM && ms_syncfs(now[0].fd) == 0;
+    for t in now { synced.push(if all { 0 } else { ms_fsync(t.fd) }); }
+    for t, i in now {
         if needs[t.need].st != READY {
             discard(t);
             continue;
@@ -507,7 +594,7 @@ fn commit() {
         if r < 0 { fail(t.need, r); }
     }
     ready.clear();
-    ready_bytes = 0;
+    ready.append(rest);
 }
 
 fn delete(n: i64) -> i64 {
@@ -560,8 +647,9 @@ fn pull() {
         let r = start(n);
         if r < 0 { fail(n, r); }
     }
-    if asked == 0 || ready.len >= BATCH || ready_bytes > 64 << 20 { commit(); }
+    if asked == 0 || pushed_in || ready.len >= BATCH || ready_bytes > 64 << 20 { commit(); }
     if asked == 0 && next_need == needs.len {
+        drop_partial();
         // Дети идут после родителей, удалять надо наоборот; и только когда с удаляемых всё скопировано.
         while dels.len > 0 {
             let n = dels.pop();
