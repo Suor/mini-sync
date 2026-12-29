@@ -78,7 +78,7 @@ fn disconnect(e: i64, keep: bool) {
     if greeted {
         var why: u8[>..] = [];
         put_error(why, e);
-        say(str("пир отключился: ", why));
+        say(str("peer disconnected: ", why));
     }
     ms_close(peer.fd);
     for i in serve_head..serves.len { if serves[i].fd >= 0 { ms_close(serves[i].fd); } }
@@ -151,7 +151,7 @@ fn on_hello(c: Cur&) -> i64 {
     peer.sent_seq = 0;
     push_left = PUSH;
     greeted = true;
-    say("пир подключён");
+    say("peer connected");
     if bloated() { compact_all(peer.acked); }
     return if c.bad { E_TORN } else { 0 };
 }

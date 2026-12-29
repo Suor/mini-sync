@@ -63,10 +63,10 @@ fn folder(path: &str) -> std::result::Result<Folder, String> {
     let name = match path.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => rest.trim_matches('/'),
         None if path.starts_with('/') && path.len() > 1 => path.trim_end_matches('/'),
-        _ => return Err(format!("непонятный раздел: [{path}]")),
+        _ => return Err(format!("unknown section: [{path}]")),
     };
     if name.split('/').any(|p| p == "." || p == "..") {
-        return Err("в пути папки есть . или ..".into());
+        return Err("folder path has . or .. in it".into());
     }
     Ok(Folder { name: name.into(), root: real(home().join(name)), rules: Rules::default() })
 }
@@ -96,7 +96,7 @@ fn parse(file: &Path, text: &str, me: &str) -> Result<Config> {
                 path => {
                     let f = folder(&path.replace("\\#", "#")).map_err(bad)?;
                     if folders.iter().any(|o| o.root == f.root) {
-                        return Err(bad(format!("папка {path} уже есть")));
+                        return Err(bad(format!("duplicate folder {path}")));
                     }
                     folders.push(f);
                     Section::Folder
@@ -105,19 +105,19 @@ fn parse(file: &Path, text: &str, me: &str) -> Result<Config> {
             continue;
         }
         match section {
-            Section::None => return Err(bad("строка до первого раздела".into())),
+            Section::None => return Err(bad("line before the first section".into())),
             Section::Hosts => {
-                let (name, addr) = line.split_once('=').ok_or_else(|| bad("нужно: имя = адрес".into()))?;
+                let (name, addr) = line.split_once('=').ok_or_else(|| bad("expected: name = address".into()))?;
                 let (name, addr) = (name.trim(), addr.trim());
                 if hosts.iter().any(|h| h.1 == name) {
-                    return Err(bad(format!("машина {name} уже есть")));
+                    return Err(bad(format!("duplicate host {name}")));
                 }
-                hosts.push((address(addr).ok_or_else(|| bad(format!("нужен адрес IPv4, а не {addr}")))?, name.into()));
+                hosts.push((address(addr).ok_or_else(|| bad(format!("expected an IPv4 address, not {addr}")))?, name.into()));
             }
             Section::Ignore => {
                 let mut pat = Pat::parse(line).map_err(bad)?;
                 if !std::mem::replace(&mut pat.open, false) {
-                    return Err(bad("в [ignore] пишут без !".into()));
+                    return Err(bad("[ignore] lines go without !".into()));
                 }
                 common.push(pat);
             }
@@ -126,14 +126,14 @@ fn parse(file: &Path, text: &str, me: &str) -> Result<Config> {
     }
 
     let bad = |what: String| Error::other(format!("{}: {what}", file.display()));
-    let own = hosts.iter().position(|h| h.1 == me).ok_or_else(|| bad(format!("в [hosts] нет этой машины, {me}")))?;
+    let own = hosts.iter().position(|h| h.1 == me).ok_or_else(|| bad(format!("this machine, {me}, is not in [hosts]")))?;
     if hosts.len() != 2 {
-        return Err(bad("в [hosts] пока может быть только две машины".into()));
+        return Err(bad("[hosts] should have exactly two machines for now".into()));
     }
     let ((peer_addr, peer), (addr, _)) = (hosts.swap_remove(1 - own), hosts.pop().unwrap());
 
     if folders.is_empty() {
-        return Err(bad("нет ни одной папки".into()));
+        return Err(bad("no folders".into()));
     }
     let mut taken: Vec<PathBuf> = folders.iter().map(|f| f.root.clone()).collect();
     taken.extend([real(state()), real(versions())]);
@@ -142,7 +142,7 @@ fn parse(file: &Path, text: &str, me: &str) -> Result<Config> {
         // Скорее всего, хотели «только это», а синхронизировалось бы всё.
         if let Some(p) = own.first().filter(|p| p.open && f.rules.gate(&p.text, true) == Gate::Open) {
             let text = String::from_utf8_lossy(&p.text);
-            return Err(bad(format!("[{}]: {text} и так синхронизируется; если нужно только это, первой строкой — !/*", show(&f.name))));
+            return Err(bad(format!("[{}]: {text} is synced anyway; to sync only what is named, start with !/*", show(&f.name))));
         }
         f.rules.pats.extend(own);
         let inner = taken.iter().filter_map(|p| p.strip_prefix(&f.root).ok()).filter(|p| !p.as_os_str().is_empty());

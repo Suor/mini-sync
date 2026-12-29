@@ -42,7 +42,7 @@ impl Pat {
         // В git скобки буквальны, в Mutagen — перечисление: молча выбрать одно значило бы не закрыть нужное.
         let odd = |part: &str| part.is_empty() || part == "." || part == ".." || part.contains("**") && part != "**";
         if p.contains('{') || p.split('/').any(odd) {
-            return Err(format!("правило не поддерживается: {line}"));
+            return Err(format!("unsupported rule: {line}"));
         }
         let at = match (rooted, p.contains("**")) {
             (false, _) => Where::Name,

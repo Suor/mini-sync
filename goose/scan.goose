@@ -323,12 +323,12 @@ fn alive(f: i64) -> bool {
     let root = folders[f].root[..];
     var m = Meta { .. };
     if ms_stat(-100, str(root, "/.stfolder"), m) < 0 && ms_stat(-100, str(root, "/.git"), m) < 0 {
-        stop_folder(f, "нет маркера .stfolder или .git");
+        stop_folder(f, "no .stfolder or .git marker");
         return false;
     }
     // Переименование в архив, syncfs пачки и порядок записи журнала верны в пределах одной ФС.
     if ms_dev(root) != ms_dev(cfg.versions) {
-        stop_folder(f, "не на той ФС, где versions");
+        stop_folder(f, "not on the same filesystem as versions");
         return false;
     }
     return true;

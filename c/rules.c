@@ -99,7 +99,7 @@ static bool include(const char *root, const char *name, char *err, size_t size) 
     snprintf(path, sizeof path, "%s/%s", root, name);
     size_t at = rule_src.len;
     if (!read_file(path, &rule_src)) {
-        snprintf(err, size, "%s: не читается", name);
+        snprintf(err, size, "%s: cannot read", name);
         return false;
     }
     const char *p = (char *)rule_src.p + at, *hi = (char *)rule_src.p + rule_src.len;
@@ -115,7 +115,7 @@ static bool include(const char *root, const char *name, char *err, size_t size) 
             snprintf(other, sizeof other, "%.*s", (int)trim(&file, line + len), file);
             if (!include(root, other, err, size)) return false;
         } else if (!add_rule(line, len)) {
-            snprintf(err, size, "%s: правило не поддерживается: %.*s", name, (int)len, line);
+            snprintf(err, size, "%s: unsupported rule: %.*s", name, (int)len, line);
             return false;
         }
     }

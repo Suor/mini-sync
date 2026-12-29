@@ -53,7 +53,7 @@ impl Diff {
             let (files, size) = total(&path, &m, &rel, at);
             let mut line = [b"    ", sign.as_bytes(), b" ", &rel].concat();
             if m.is_dir() {
-                let _ = write!(line, "/  (файлов: {files}, МБ: {})", size.div_ceil(1_000_000));
+                let _ = write!(line, "/  (files: {files}, MB: {})", size.div_ceil(1_000_000));
             }
             self.lines.push(line);
         }
@@ -77,8 +77,8 @@ pub fn check(old: Option<&Config>, new: &Config) -> Result<()> {
         removed |= d.removed;
         let note = match (old, f.root.is_dir()) {
             (Some(_), _) => "",
-            (None, true) => "  новая",
-            (None, false) => "  новая, каталога здесь нет, будет создан",
+            (None, true) => "  new",
+            (None, false) => "  new, no such directory here, it will be created",
         };
         writeln!(out, "{}{note}", show(&f.name))?;
         for l in d.lines {
@@ -88,13 +88,13 @@ pub fn check(old: Option<&Config>, new: &Config) -> Result<()> {
     }
     for f in gone {
         (same, removed) = (false, true);
-        writeln!(out, "{}  больше не синхронизируется", show(&f.name))?;
+        writeln!(out, "{}  is not synced anymore", show(&f.name))?;
     }
     if same {
-        writeln!(out, "файлы те же")?;
+        writeln!(out, "same files")?;
     }
     if removed {
-        writeln!(out, "То, что перестанет синхронизироваться, останется на обеих машинах.")?;
+        writeln!(out, "What stops syncing stays on both machines.")?;
     }
     Ok(())
 }

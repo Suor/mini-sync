@@ -23,7 +23,7 @@ bool same_target(u32 id, const char *target, size_t len) {
 }
 
 static u32 add_name(const char *s, size_t len) {
-    if (names.len + len >= NIL) die("слишком много имён");
+    if (names.len + len >= NIL) die("too many names");
     u32 at = names.len;
     put(&names, s, len);
     put8(&names, 0);
@@ -32,7 +32,7 @@ static u32 add_name(const char *s, size_t len) {
 
 static u32 push_entry(u32 parent, const char *name, size_t len) {
     if (!ents) ents = reserve(sizeof(Entry) << 27);
-    if (nents == 1 << 27) die("слишком много файлов");
+    if (nents == 1 << 27) die("too many files");
     ents[nents] = (Entry){ .parent = parent, .next = NIL, .child = NIL, .name = add_name(name, len), .name_len = len, .wd = -1 };
     return nents++;
 }
@@ -60,7 +60,7 @@ u32 intern(u32 parent, const char *name, size_t len) {
         slots = slots ? slots * 2 : 1024;
         free(table);
         table = malloc(slots * sizeof *table);
-        if (!table) die("нет памяти");
+        if (!table) die("out of memory");
         memset(table, 0xff, slots * sizeof *table);
         for (u32 i = 0; i < nents; i++)
             if (!is_root(i)) *slot(ents[i].parent, name_of(i), ents[i].name_len) = i;
@@ -220,7 +220,7 @@ bool set_rules_hash(u64 h) {
 void save(void) {
     if (!jbuf.len) return;
     // Дальше индекс разошёлся бы с диском.
-    if (write_all(jfd, jbuf.p, jbuf.len) < 0) die("журнал не пишется: %m");
+    if (write_all(jfd, jbuf.p, jbuf.len) < 0) die("cannot write the journal: %m");
     jsize += jbuf.len;
     clear(&jbuf);
 }
@@ -256,7 +256,7 @@ void compact(u64 acked) {
         if (jbuf.len > 1 << 20) save();
     }
     save();
-    if (fsync(jfd) < 0 || rename(tmp, jpath) < 0) die("журнал не пишется: %m");
+    if (fsync(jfd) < 0 || rename(tmp, jpath) < 0) die("cannot write the journal: %m");
     jbase = jsize;
 }
 

@@ -87,7 +87,7 @@ static void gone_add(u32 id) {
         u32 n = gone_slots, *old = gone;
         gone_slots = max(n * 2, 256u);
         gone = malloc(gone_slots * sizeof *gone);
-        if (!gone) die("нет памяти");
+        if (!gone) die("out of memory");
         memset(gone, 0xff, gone_slots * sizeof *gone);
         for (u32 i = 0; i < n; i++)
             if (old[i] != NIL) *gone_slot(ents[old[i]].size, ents[old[i]].mtime) = old[i];

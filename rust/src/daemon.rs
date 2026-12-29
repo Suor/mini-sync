@@ -558,15 +558,15 @@ impl Daemon {
         let known = |ix: &Index| ix.e.iter().enumerate().skip(self.names.len()).any(|(id, e)| e.state == LIVE && ix.root(id as u32) == f as u32);
         let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
         let err = match std::fs::read_dir(&root).map(|mut d| d.next().is_none()) {
-            Ok(true) if known(&self.ix) => "папка опустела: удаление всего пиру не отправлено".into(),
-            Err(e) if e.kind() == ErrorKind::NotFound && known(&self.ix) => "папка пропала".into(),
+            Ok(true) if known(&self.ix) => "folder became empty: not telling the peer to delete everything".into(),
+            Err(e) if e.kind() == ErrorKind::NotFound && known(&self.ix) => "folder disappeared".into(),
             Err(e) if e.kind() == ErrorKind::NotFound => match std::fs::create_dir_all(&root) {
                 Ok(()) => return self.alive(f),
                 Err(e) => e.to_string(),
             },
             Err(e) => e.to_string(),
             // Переименование в архив, syncfs пачки и порядок записи журнала верны в пределах одной ФС.
-            Ok(_) if dev(&root) != dev(&config::versions()) => "не на той ФС, где старые версии".into(),
+            Ok(_) if dev(&root) != dev(&config::versions()) => "not on the same filesystem as old versions".into(),
             Ok(_) => return true,
         };
         self.folders[f].err = Some(err);
@@ -579,17 +579,17 @@ impl Daemon {
         let err = match config::draft(&self.cfg.file, &self.cfg.name) {
             Ok(new) if new.hash == self.cfg.hash => None,
             Ok(_) => {
-                self.disconnect("новая настройка", true);
+                self.disconnect("new config", true);
                 self.save();
                 let mut args = std::env::args_os();
                 let e = std::process::Command::new(args.next().unwrap()).args(args).exec();
-                eprintln!("перезапуск: {e}");
+                eprintln!("restart: {e}");
                 std::process::exit(1);
             }
             Err(e) => Some(e.to_string()),
         };
         if let Some(e) = err.as_ref().filter(|_| err != self.cfg_err) {
-            eprintln!("действует прежняя настройка: {e}");
+            eprintln!("previous config stays in force: {e}");
         }
         self.cfg_err = err;
     }
@@ -612,7 +612,7 @@ impl Daemon {
     fn save(&mut self) {
         if let Err(e) = self.journal.flush() {
             // Дальше индекс разошёлся бы с диском.
-            eprintln!("журнал: {e}");
+            eprintln!("journal: {e}");
             std::process::exit(1);
         }
     }
@@ -762,7 +762,7 @@ impl Daemon {
         let dir = self.parent_dir(id, false)?;
         let name = c(self.ix.name(id));
         match sys::statat(dir.0, &name) {
-            Ok(m) if m.kind == DIR => return Err(retry("стал каталогом")),
+            Ok(m) if m.kind == DIR => return Err(retry("became a directory")),
             Ok(m) if m.kind != OTHER => {
                 self.observe(id, m, dir.0, &name);
                 self.revive(self.ix.e[id as usize].parent);
@@ -926,7 +926,7 @@ impl Daemon {
     fn start(&mut self, n: usize) -> Result<()> {
         let (id, m) = (self.needs[n].id, self.needs[n].m);
         if self.folders[self.ix.root(id) as usize].err.is_some() {
-            return Err(retry("папка остановлена"));
+            return Err(retry("folder is stopped"));
         }
         let conflict = match self.plan_need(n) {
             Plan::Skip => {
@@ -978,7 +978,7 @@ impl Daemon {
             return Ok(());
         }
         self.mark(id);
-        Err(retry("изменился здесь"))
+        Err(retry("changed here"))
     }
 
     fn make_dir(&mut self, n: usize, conflict: bool) -> Result<()> {
@@ -1081,7 +1081,7 @@ impl Daemon {
     fn delete(&mut self, n: usize) -> Result<()> {
         let id = self.needs[n].id;
         if self.folders[self.ix.root(id) as usize].err.is_some() {
-            return Err(retry("папка остановлена"));
+            return Err(retry("folder is stopped"));
         }
         if let Plan::Skip = self.plan_need(n) {
             self.finish(n);
@@ -1116,7 +1116,7 @@ impl Daemon {
             return Ok(());
         }
         if !waiting.is_empty() {
-            return Err(retry("ждёт удаления содержимого"));
+            return Err(retry("waits for its contents to be deleted"));
         }
         match sys::unlinkat(dir.0, &c(self.ix.name(id)), libc::AT_REMOVEDIR) {
             Err(e) if !is(&e, libc::ENOTEMPTY) && !is(&e, libc::ENOENT) => return Err(e),
@@ -1167,7 +1167,7 @@ impl Daemon {
         let file = sys::openat(dir.0, &c(self.ix.name(id)), libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
         if self.ix.e[id as usize].state != LIVE || sys::fstat(file.0)? != self.ix.meta(id) {
             self.mark(id);
-            return Err(retry("изменился"));
+            return Err(retry("changed"));
         }
         Ok(file)
     }
@@ -1189,7 +1189,7 @@ impl Daemon {
         let dir = self.parent_dir(id, true)?;
         let name = self.temp_name(n);
         if std::mem::take(&mut self.needs[n].resume) {
-            let p = self.partial.take().ok_or_else(|| retry("нет начатого"))?;
+            let p = self.partial.take().ok_or_else(|| retry("no partial file"))?;
             sys::rename(dir.0, &p.name, dir.0, &name, 0)?;
             sys::check(unsafe { libc::ftruncate(p.file.0, size as i64) })?;
             return Ok(Temp { need: n, file: p.file });
@@ -1203,7 +1203,7 @@ impl Daemon {
                 sys::copy(old.0, t.file.0, was.size.min(size))?;
                 if sys::fstat(old.0)? != was {
                     self.mark(s);
-                    return Err(retry("изменился"));
+                    return Err(retry("changed"));
                 }
             }
             sys::check(unsafe { libc::ftruncate(t.file.0, size as i64) })
@@ -1241,7 +1241,7 @@ impl Daemon {
                 self.discard(t);
             }
             match self.needs[n].st {
-                St::Asked => return Err(retry("меняется у пира")),
+                St::Asked => return Err(retry("is changing at the peer")),
                 St::Broken => self.needs[n].st = St::Failed,
                 _ => {}
             }
@@ -1370,7 +1370,7 @@ impl Daemon {
     /// `keep`: принятое ещё годится.
     fn disconnect(&mut self, why: &str, keep: bool) {
         if self.peer.as_ref().is_some_and(|p| p.hello) {
-            eprintln!("пир отключился: {why}");
+            eprintln!("peer disconnected: {why}");
         }
         if keep {
             self.commit();
@@ -1429,7 +1429,7 @@ impl Daemon {
                 continue;
             }
             // Старое соединение могло остаться от уснувшего ноутбука.
-            self.disconnect("подключился заново", true);
+            self.disconnect("reconnected", true);
             tune(sock.as_raw_fd());
             self.peer = Some(Peer::new(sock, true));
             self.greet();
@@ -1458,7 +1458,7 @@ impl Daemon {
             while len - at >= 4 {
                 let n = u32::from_le_bytes(inb[at..at + 4].try_into().unwrap()) as usize;
                 if n == 0 || n > 256 << 20 {
-                    return Err(Error::other("испорченный поток"));
+                    return Err(Error::other("corrupted stream"));
                 }
                 if len - at - 4 < n {
                     break;
@@ -1482,12 +1482,12 @@ impl Daemon {
 
     fn message(&mut self, kind: u8, mut r: Reader) -> Result<()> {
         if kind != HELLO && !self.peer.as_ref().unwrap().hello {
-            return Err(Error::other("нет приветствия"));
+            return Err(Error::other("no hello"));
         }
         match kind {
             HELLO => {
                 if r.text()? != PROTOCOL || r.text()? != self.cfg.peer.as_bytes() {
-                    return Err(Error::other("не тот пир или версия"));
+                    return Err(Error::other("wrong peer or version"));
                 }
                 let p = self.peer.as_mut().unwrap();
                 p.hello = true;
@@ -1504,7 +1504,7 @@ impl Daemon {
                 (p.cursor, p.end) = (self.names.len(), self.ix.e.len());
                 self.changed.clear();
                 self.sent_seq = 0;
-                eprintln!("пир подключён");
+                eprintln!("peer connected");
                 if self.journal.bloated() {
                     self.journal.compact(&self.ix, &self.names, self.peer.as_ref().unwrap().acked)?;
                 }
@@ -1544,7 +1544,7 @@ impl Daemon {
             DATA | END => {
                 let n = r.u32()? as usize;
                 if n >= self.needs.len() {
-                    return Err(Error::other("ответ без запроса"));
+                    return Err(Error::other("unrequested reply"));
                 }
                 let res = if kind == DATA { r.u64().and_then(|off| self.data(n, off, r.0)) } else { r.u8().and_then(|ok| self.end(n, ok == 1)) };
                 if let Err(e) = res {
@@ -1557,7 +1557,7 @@ impl Daemon {
                     }
                 }
             }
-            _ => return Err(Error::other("неизвестное сообщение")),
+            _ => return Err(Error::other("unknown message")),
         }
         Ok(())
     }
@@ -1641,7 +1641,7 @@ impl Daemon {
     /// Шлёт очередные блоки файла; `true`, когда он кончился.
     fn serve(&mut self, p: &mut Peer, s: &mut Serve, budget: &mut i64) -> Result<bool> {
         if s.id == NIL {
-            return Err(retry("нет такого"));
+            return Err(retry("no such file"));
         }
         if s.file.is_none() {
             s.file = Some(self.open_file(s.id)?);
@@ -1672,7 +1672,7 @@ impl Daemon {
         }
         if sys::fstat(fd)? != s.m {
             self.mark(s.id);
-            return Err(retry("изменился"));
+            return Err(retry("changed"));
         }
         Ok(true)
     }
@@ -1733,7 +1733,7 @@ impl Daemon {
         let watches = self.wds.iter().filter(|&&w| w != NIL).count();
         let _ = writeln!(out, "peer={peer} watches={watches} pending={}", self.dirty.len());
         if let Some(e) = &self.cfg_err {
-            let _ = writeln!(out, "    действует прежняя настройка: {e}");
+            let _ = writeln!(out, "    previous config stays in force: {e}");
         }
         if let Some(e) = &self.watch_err {
             let _ = writeln!(out, "    inotify: {e}");
@@ -1760,7 +1760,7 @@ impl Daemon {
             let state = if f.err.is_some() { "stopped" } else { "ok" };
             let _ = write!(out, "{:32} {state:10} files={files:<7} need={need:<5} errors={}", config::show(&f.name), errors.len());
             if !conflicts.is_empty() {
-                let _ = write!(out, "  conflicts={} ⚠ РАЗОБРАТЬ", conflicts.len());
+                let _ = write!(out, "  conflicts={} ⚠ RESOLVE", conflicts.len());
             }
             let _ = writeln!(out);
             if let Some(e) = &f.err {

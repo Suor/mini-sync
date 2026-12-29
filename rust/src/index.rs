@@ -61,7 +61,7 @@ pub struct Reader<'a>(pub &'a [u8]);
 impl<'a> Reader<'a> {
     pub fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         if n > self.0.len() {
-            return Err(Error::other("оборванная запись"));
+            return Err(Error::other("truncated record"));
         }
         let (a, b) = self.0.split_at(n);
         self.0 = b;

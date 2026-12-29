@@ -97,7 +97,7 @@ fn add_rule(line: const u8[:]) -> bool {
 recursive fn include(root: const u8[:], name: const u8[:], err: u8[>..]&) {
     let lo = rule_src.len;
     if !read_file(str(root, "/", name), rule_src) {
-        format(err, name, ": не читается");
+        format(err, name, ": cannot read");
         return;
     }
     let hi = rule_src.len;
@@ -111,7 +111,7 @@ recursive fn include(root: const u8[:], name: const u8[:], err: u8[>..]&) {
         if starts_with(line, "#include ") {
             include(root, trim(line[9..]), err);
         } else if !add_rule(line) {
-            format(err, name, ": правило не поддерживается: ", line);
+            format(err, name, ": unsupported rule: ", line);
         }
     }
 }

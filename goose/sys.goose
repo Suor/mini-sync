@@ -84,14 +84,14 @@ fn now_secs() -> i64 { ms_now() / SECOND }
 
 fn put_error(out: u8[>..]&, e: i64) {
     match e {
-        E_CHANGED => out.append("изменился здесь"),
-        E_STOPPED => out.append("папка остановлена"),
-        E_PEER => out.append("меняется у пира"),
-        E_WAIT => out.append("ждёт удаления содержимого"),
-        E_NAME => out.append("стал каталогом"),
-        E_TORN => out.append("испорченный поток"),
-        E_CLOSED => out.append("соединение закрыто"),
-        E_WRONG => out.append("не тот пир или версия"),
+        E_CHANGED => out.append("changed here"),
+        E_STOPPED => out.append("folder is stopped"),
+        E_PEER => out.append("is changing at the peer"),
+        E_WAIT => out.append("waits for its contents to be deleted"),
+        E_NAME => out.append("became a directory"),
+        E_TORN => out.append("corrupted stream"),
+        E_CLOSED => out.append("connection closed"),
+        E_WRONG => out.append("wrong peer or version"),
         _ => format(out, "errno ", -e),
     }
 }

@@ -64,7 +64,7 @@ fn put_status(out: u8[>..]&) {
         out.append(" need=");
         column(out, str(waits[f]), 5);
         format(out, " errors=", errors[f]);
-        if conflicts[f] > 0 { format(out, "  conflicts=", conflicts[f], " ⚠ РАЗОБРАТЬ"); }
+        if conflicts[f] > 0 { format(out, "  conflicts=", conflicts[f], " ⚠ RESOLVE"); }
         out.push('\n');
         if d.stopped { format(out, "    ", d.err, "\n"); }
         for id in copies { if root_of(id) == f { format(out, "    ", path_of(id), "\n"); } }
@@ -175,7 +175,7 @@ fn each_setting<F>(text: const u8[:]) {
 
 fn load_config(file: const u8[:]) {
     var text: u8[>..] = [];
-    if !read_file(file, text) { die(str(file, ": не читается")); }
+    if !read_file(file, text) { die(str(file, ": cannot read")); }
     var connect = false;
     each_setting(text) { key, val =>
         var ok = true;
@@ -208,10 +208,10 @@ fn load_config(file: const u8[:]) {
         if !ok { die(str(file, ": ", key, " ", val)); }
     };
     if cfg.name.len == 0 || cfg.peer.len == 0 || cfg.name == cfg.peer || folders.len == 0 {
-        die(str(file, ": нужны разные name и peer, и folders"));
+        die(str(file, ": needs different name and peer, and folders"));
     }
-    if cfg.listen == connect || cfg.listen != (cfg.from != 0) { die(str(file, ": нужно либо listen с from, либо connect")); }
-    if cfg.state.len == 0 || cfg.versions.len == 0 { die(str(file, ": нужны state и versions")); }
+    if cfg.listen == connect || cfg.listen != (cfg.from != 0) { die(str(file, ": needs either listen with from, or connect")); }
+    if cfg.state.len == 0 || cfg.versions.len == 0 { die(str(file, ": needs state and versions")); }
 }
 
 fn add_folder(name: const u8[:], root: const u8[:]) {
@@ -221,12 +221,12 @@ fn add_folder(name: const u8[:], root: const u8[:]) {
 
 fn make_all(dir: const u8[:]) {
     make_dirs(dir);
-    if !make_dir(dir) { die(str(dir, ": не создаётся")); }
+    if !make_dir(dir) { die(str(dir, ": cannot create")); }
 }
 
 fn ask_daemon(sock: const u8[:], line: const u8[:]) {
     let fd = ms_unix(sock, false);
-    if fd < 0 { die("демон не отвечает"); }
+    if fd < 0 { die("daemon does not respond"); }
     ms_write(fd as! i32, line);
     loop {
         let n = ms_read(fd as! i32, scratch);
@@ -358,7 +358,7 @@ fn main() {
         file.append(full_path(".config/mini-sync.conf"));
     }
     if argv.len <= first {
-        say("mini-sync [-c файл] run | status | list ПАПКА | rescan");
+        say("mini-sync [-c FILE] run | status | list FOLDER | rescan");
         exit(2);
     }
     load_config(file);
@@ -372,9 +372,9 @@ fn main() {
     }
     make_all(cfg.state);
     make_all(cfg.versions);
-    if ms_lock(str(cfg.state, "/lock")) < 0 { die("уже запущен"); }
+    if ms_lock(str(cfg.state, "/lock")) < 0 { die("already running"); }
     let ctl = ms_unix(sock, true);
-    if ctl < 0 { die("управляющий сокет не создаётся"); }
+    if ctl < 0 { die("cannot create the control socket"); }
     me = if compare(cfg.name, cfg.peer) > 0 { 1 } else { 0 };
     ino = ms_inotify() as! i32;
     var roots: const u8[:][>..] = [];

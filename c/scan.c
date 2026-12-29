@@ -279,8 +279,8 @@ static bool alive(Folder *f) {
     snprintf(b, sizeof b, "%s/.git", f->root);
     struct stat root, versions;
     // Переименование в архив, syncfs пачки и порядок записи журнала верны в пределах одной ФС.
-    if (access(a, F_OK) && access(b, F_OK)) stop_folder(f, "нет маркера .stfolder или .git");
-    else if (stat(f->root, &root) || stat(cfg.versions, &versions) || root.st_dev != versions.st_dev) stop_folder(f, "не на той ФС, где versions");
+    if (access(a, F_OK) && access(b, F_OK)) stop_folder(f, "no .stfolder or .git marker");
+    else if (stat(f->root, &root) || stat(cfg.versions, &versions) || root.st_dev != versions.st_dev) stop_folder(f, "not on the same filesystem as versions");
     else return true;
     return false;
 }

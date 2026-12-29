@@ -42,7 +42,7 @@ def test_broken_config_changes_nothing(pair):
     a, b = pair.a, pair.b
     pair.start()
     good = a.conf.read_text()
-    warnings = lambda: a.ctl("status").count("действует прежняя настройка")
+    warnings = lambda: a.ctl("status").count("previous config stays in force")
     a.conf.write_text(good + "[oops]\n")
     until(lambda: warnings() == 1)
     a.stop()
@@ -100,8 +100,8 @@ def test_check_shows_what_changes(pair):
     env = {**os.environ, "HOME": str(a.home)}
     r = subprocess.run([BIN["rust"], "-n", "aaa", "-c", draft, "check"], env=env, capture_output=True, text=True)
     assert r.stdout.splitlines() == [
-        "~/work", "    - logs/  (файлов: 1, МБ: 1)", "~/more  новая", "    + f",
-        "То, что перестанет синхронизироваться, останется на обеих машинах."]
+        "~/work", "    - logs/  (files: 1, MB: 1)", "~/more  new", "    + f",
+        "What stops syncing stays on both machines."]
 
 
 @RUST
@@ -118,15 +118,15 @@ HOSTS = "[hosts]\naaa = 1.1.1.1\nbbb = 1.1.1.2\n"
 
 
 @pytest.mark.parametrize("text, error", [
-    ("[hosts]\naaa = x", ":2: нужен адрес IPv4, а не x"),
-    ("[hosts]\naaa = 1.1.1.1\naaa = 1.1.1.2", ":3: машина aaa уже есть"),
-    ("[hosts]\nbbb = 1.1.1.1\n[~/a]", ": в [hosts] нет этой машины, aaa"),
-    (HOSTS + "[a]", ":4: непонятный раздел: [a]"),
-    (HOSTS + "[~/a]\n{x,y}", ":5: правило не поддерживается: {x,y}"),
-    (HOSTS + "[~/a]\n[~/a/]", ":5: папка ~/a/ уже есть"),
-    (HOSTS + "[ignore]\n!tmp", ":5: в [ignore] пишут без !"),
-    ("tmp", ":1: строка до первого раздела"),
-    (HOSTS + "[~]\n.zshrc", ": [~]: .zshrc и так синхронизируется; если нужно только это, первой строкой — !/*"),
+    ("[hosts]\naaa = x", ":2: expected an IPv4 address, not x"),
+    ("[hosts]\naaa = 1.1.1.1\naaa = 1.1.1.2", ":3: duplicate host aaa"),
+    ("[hosts]\nbbb = 1.1.1.1\n[~/a]", ": this machine, aaa, is not in [hosts]"),
+    (HOSTS + "[a]", ":4: unknown section: [a]"),
+    (HOSTS + "[~/a]\n{x,y}", ":5: unsupported rule: {x,y}"),
+    (HOSTS + "[~/a]\n[~/a/]", ":5: duplicate folder ~/a/"),
+    (HOSTS + "[ignore]\n!tmp", ":5: [ignore] lines go without !"),
+    ("tmp", ":1: line before the first section"),
+    (HOSTS + "[~]\n.zshrc", ": [~]: .zshrc is synced anyway; to sync only what is named, start with !/*"),
 ], ids=["address", "host-twice", "host", "section", "rule", "twice", "ignore", "no-section", "no-op"])
 def test_config_errors(tmp_path, text, error):
     conf = tmp_path / "config"

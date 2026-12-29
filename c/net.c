@@ -88,7 +88,7 @@ static void clear_changed(void) {
 void disconnect(i64 e, bool keep) {
     if (!keep) drop_partial();
     if (peer.fd < 0) return;
-    if (greeted) fprintf(stderr, "пир отключился: %s\n", reason(e));
+    if (greeted) fprintf(stderr, "peer disconnected: %s\n", reason(e));
     close(peer.fd);
     for (size_t i = serve_head; i < nserves; i++)
         if (serves[i].fd >= 0) close(serves[i].fd);
@@ -131,7 +131,7 @@ static i64 on_hello(Cur *c) {
     peer.sent_seq = 0;
     push_left = PUSH;
     greeted = true;
-    fprintf(stderr, "пир подключён\n");
+    fprintf(stderr, "peer connected\n");
     if (bloated()) compact(peer.acked);
     return 0;
 }

@@ -240,7 +240,7 @@ fn set_rules_hash(h: u64) -> bool {
 fn save() {
     if jbuf.len == 0 { return; }
     // Дальше индекс разошёлся бы с диском.
-    if ms_write(jfd, jbuf) < 0 { die("журнал не пишется"); }
+    if ms_write(jfd, jbuf) < 0 { die("cannot write the journal"); }
     jsize += jbuf.len;
     jbuf.clear();
 }
@@ -251,7 +251,7 @@ fn compact(roots: const u8[:][:], acked: u64) {
     delete_file(tmp);
     if jfd >= 0 { ms_close(jfd); }
     let fd = ms_append(tmp);
-    if fd < 0 { die("журнал не создаётся"); }
+    if fd < 0 { die("cannot create the journal"); }
     jfd = fd as! i32;
     jbuf.clear();
     jsize = 0;
@@ -266,7 +266,7 @@ fn compact(roots: const u8[:][:], acked: u64) {
         if jbuf.len > 1 << 20 { save(); }
     }
     save();
-    if ms_fsync(jfd) < 0 || !rename_file(tmp, jpath) { die("журнал не пишется"); }
+    if ms_fsync(jfd) < 0 || !rename_file(tmp, jpath) { die("cannot write the journal"); }
     jbase = jsize;
 }
 
@@ -313,6 +313,6 @@ fn open_journal(roots: const u8[:][:]) {
     // Номера папок и обрыв в хвосте чинит перезапись, дописывать поверх нельзя.
     if torn || !same || live * 2 < data.len { compact(roots, 0); return; }
     let fd = ms_append(jpath);
-    if fd < 0 { die("журнал не открывается"); }
+    if fd < 0 { die("cannot open the journal"); }
     jfd = fd as! i32;
 }

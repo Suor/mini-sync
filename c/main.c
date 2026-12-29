@@ -41,7 +41,7 @@ static void put_status(Buf *out) {
     char path[PATH];
     for (u32 f = 0; f < nfolders; f++) {
         print(out, "%-18s %-10s files=%-7u need=%-5u errors=%u", folders[f].name, folders[f].stopped ? "stopped" : "ok", rows[f].files, rows[f].need, rows[f].errors);
-        if (rows[f].conflicts) print(out, "  conflicts=%u ⚠ РАЗОБРАТЬ", rows[f].conflicts);
+        if (rows[f].conflicts) print(out, "  conflicts=%u ⚠ RESOLVE", rows[f].conflicts);
         print(out, "\n");
         if (folders[f].stopped) print(out, "    %s\n", folders[f].err);
         for (u32 *id = (u32 *)copies.p; (u8 *)id < copies.p + copies.len; id++) {
@@ -101,7 +101,7 @@ static void clean_versions(const char *dir) {
     int n = scandir(dir, &list, 0, 0), nv = 0;
     if (n < 0) return;
     Version *vs = malloc((n + 1) * sizeof *vs);
-    if (!vs) die("нет памяти");
+    if (!vs) die("out of memory");
     char path[2 * PATH];
     for (int i = 0; i < n; i++) {
         char *name = list[i]->d_name;
@@ -162,7 +162,7 @@ static bool next_setting(char **text, char **key, char **val) {
 
 static char *read_text(const char *path) {
     Buf b = { 0 };
-    if (!read_file(path, &b)) die("%s: не читается", path);
+    if (!read_file(path, &b)) die("%s: cannot read", path);
     put8(&b, 0);
     return (char *)b.p;
 }
@@ -188,28 +188,28 @@ static void load_config(const char *file) {
         else if (!strcmp(key, "versions")) cfg.versions = full_path(val);
         else if (!strcmp(key, "folders")) {
             for (char *list = read_text(full_path(val)), *name, *rel; next_setting(&list, &name, &rel);) {
-                if (nfolders == 1 << 16) die("слишком много папок");
+                if (nfolders == 1 << 16) die("too many folders");
                 char *path = full_path(rel), *real = realpath(path, 0);
                 folders[nfolders++] = (Folder){ .name = name, .root = real ? real : path };
             }
         } else ok = false;
         if (!ok) die("%s: %s %s", file, key, val);
     }
-    if (!cfg.name || !cfg.peer || !*cfg.name || !*cfg.peer || !strcmp(cfg.name, cfg.peer) || !nfolders) die("%s: нужны разные name и peer, и folders", file);
-    if (cfg.listen == connect || cfg.listen != (cfg.from != 0)) die("%s: нужно либо listen с from, либо connect", file);
-    if (!cfg.state || !cfg.versions) die("%s: нужны state и versions", file);
+    if (!cfg.name || !cfg.peer || !*cfg.name || !*cfg.peer || !strcmp(cfg.name, cfg.peer) || !nfolders) die("%s: needs different name and peer, and folders", file);
+    if (cfg.listen == connect || cfg.listen != (cfg.from != 0)) die("%s: needs either listen with from, or connect", file);
+    if (!cfg.state || !cfg.versions) die("%s: needs state and versions", file);
 }
 
 static struct sockaddr_un unix_addr(void) {
     struct sockaddr_un a = { .sun_family = AF_UNIX };
-    if (snprintf(a.sun_path, sizeof a.sun_path, "%s/sock", cfg.state) >= (int)sizeof a.sun_path) die("%s: слишком длинный путь для сокета", cfg.state);
+    if (snprintf(a.sun_path, sizeof a.sun_path, "%s/sock", cfg.state) >= (int)sizeof a.sun_path) die("%s: path is too long for a socket", cfg.state);
     return a;
 }
 
 static void ask_daemon(char **args) {
     struct sockaddr_un a = unix_addr();
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (connect(fd, (void *)&a, sizeof a) < 0) die("демон не отвечает: %m");
+    if (connect(fd, (void *)&a, sizeof a) < 0) die("daemon does not respond: %m");
     Buf line = { 0 };
     for (; *args; args++) print(&line, "%s%s", *args, args[1] ? " " : "\n");
     write_all(fd, line.p, line.len);
@@ -347,7 +347,7 @@ int main(int argc, char **argv) {
         argv += 2;
     }
     if (!*argv) {
-        fprintf(stderr, "mini-sync [-c файл] run | status | list ПАПКА | rescan\n");
+        fprintf(stderr, "mini-sync [-c FILE] run | status | list FOLDER | rescan\n");
         return 2;
     }
     load_config(file ? file : full_path(".config/mini-sync.conf"));
@@ -360,7 +360,7 @@ int main(int argc, char **argv) {
     char lock[2 * PATH], journal[2 * PATH];
     snprintf(lock, sizeof lock, "%s/lock", cfg.state);
     snprintf(journal, sizeof journal, "%s/journal", cfg.state);
-    if (flock(open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0644), LOCK_EX | LOCK_NB) < 0) die("уже запущен");
+    if (flock(open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0644), LOCK_EX | LOCK_NB) < 0) die("already running");
     struct sockaddr_un a = unix_addr();
     unlink(a.sun_path);
     int ctl = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);

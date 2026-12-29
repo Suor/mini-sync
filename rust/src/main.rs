@@ -47,7 +47,7 @@ fn command() -> Result<()> {
             std::io::stdout().write_all(&ask(&format!("list {}", name.trim_end_matches('/')))?)
         }
         _ => {
-            eprintln!("mini-sync [-c файл] [-n имя машины] run | check | status | list ПАПКА | rescan");
+            eprintln!("mini-sync [-c FILE] [-n HOSTNAME] run | check | status | list FOLDER | rescan");
             std::process::exit(2);
         }
     }
@@ -58,7 +58,7 @@ fn run(file: PathBuf, me: &str) -> Result<()> {
     std::fs::create_dir_all(&state)?;
     std::fs::create_dir_all(config::versions())?;
     let lock = std::fs::File::create(state.join("lock"))?;
-    lock.try_lock().map_err(|_| Error::other("уже запущен"))?;
+    lock.try_lock().map_err(|_| Error::other("already running"))?;
     // О негодном файле скажет `status`: из-за опечатки синхронизация не встаёт.
     let cfg = match (config::load(&file, me), config::current(&file, me)) {
         (Err(_), Ok(Some(old))) => old,

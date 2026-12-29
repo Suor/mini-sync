@@ -8,7 +8,7 @@
 
 void *reserve(size_t size) {
     void *p = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED) die("нет памяти");
+    if (p == MAP_FAILED) die("out of memory");
     return p;
 }
 
@@ -29,7 +29,7 @@ void free_buf(Buf *b) {
 
 void put(Buf *b, const void *p, size_t n) {
     if (!b->p) b->p = reserve(LIMIT);
-    if (b->len + n > LIMIT) die("буфер переполнен");
+    if (b->len + n > LIMIT) die("buffer overflow");
     memcpy(b->p + b->len, p, n);
     b->len += n;
 }
@@ -98,14 +98,14 @@ i64 mono_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); retur
 
 const char *reason(i64 e) {
     switch (e) {
-    case E_CHANGED: return "изменился здесь";
-    case E_STOPPED: return "папка остановлена";
-    case E_PEER: return "меняется у пира";
-    case E_WAIT: return "ждёт удаления содержимого";
-    case E_NAME: return "стал каталогом";
-    case E_TORN: return "испорченный поток";
-    case E_CLOSED: return "соединение закрыто";
-    case E_WRONG: return "не тот пир или версия";
+    case E_CHANGED: return "changed here";
+    case E_STOPPED: return "folder is stopped";
+    case E_PEER: return "is changing at the peer";
+    case E_WAIT: return "waits for its contents to be deleted";
+    case E_NAME: return "became a directory";
+    case E_TORN: return "corrupted stream";
+    case E_CLOSED: return "connection closed";
+    case E_WRONG: return "wrong peer or version";
     }
     return strerror(-e);
 }
