@@ -15,6 +15,7 @@ struct Entry {
     // У симлинка size и mtime — длина и место цели в names; у удалённого mtime — время удаления.
     size: u64 = 0,
     mtime: i64 = 0,
+    ino: u64 = 0,
     seq: u64 = 0, // 0 — пир уже знает эту версию
     ver: u32[2] = [0, 0],
     parent: u32,
@@ -134,6 +135,7 @@ fn set_entry(id: u32, state: u8, m: Meta, target: const u8[:]) {
     e.mode = m.mode;
     e.size = m.size;
     e.mtime = m.mtime;
+    e.ino = m.ino;
     if m.kind == LINK && state == LIVE {
         e.size = target.len as! u64;
         e.mtime = names.len;
@@ -145,7 +147,8 @@ fn set_entry(id: u32, state: u8, m: Meta, target: const u8[:]) {
 fn meta_of(id: u32) -> Meta {
     let e .= ents[id];
     let link = e.kind == LINK && e.state != DEAD;
-    return Meta { size: if link { 0 } else { e.size }, mtime: if link { 0 } else { e.mtime }, mode: e.mode, kind: e.kind };
+    return Meta { size: if link { 0 } else { e.size }, mtime: if link { 0 } else { e.mtime },
+                  ino: if e.kind == FILE { e.ino } else { 0 }, mode: e.mode & ~SWAPPED, kind: e.kind };
 }
 
 fn encode(out: u8[>..]&, id: u32) {
@@ -182,7 +185,7 @@ fn get_rec(c: Cur&) -> Rec {
     let seq = get64(c);
     let path = get_text(c);
     let target = get_text(c);
-    return Rec { folder: folder, state: state, m: Meta { size: size, mtime: mtime, mode: mode, kind: kind },
+    return Rec { folder: folder, state: state, m: Meta { size: size, mtime: mtime, mode: mode, kind: kind, .. },
                  ver: [v0, v1], seq: seq, path: path, target: target };
 }
 
@@ -214,7 +217,7 @@ fn seal<F>(kind: u8) {
     set32(jbuf, at + 4, sum as! i64);
 }
 
-fn log_entry(id: u32) { seal('E') { encode(jbuf, id); }; }
+fn log_entry(id: u32) { seal('E') { encode(jbuf, id); put64(jbuf, ents[id].ino); }; }
 fn log_head() { seal('H') { put64(jbuf, epoch); put64(jbuf, rules_hash); }; }
 fn log_mark() { seal('S') { put64(jbuf, peer_epoch); put64(jbuf, peer_seq); }; }
 
@@ -296,6 +299,7 @@ fn open_journal(roots: const u8[:][:]) {
                     let id = intern_path(root as! u32, r.path);
                     if ents[id].state == ABSENT { live += body.len; }
                     set_entry(id, r.state, r.m, r.target);
+                    if left(b) > 0 { ents[id].ino = get64(b); } // журнал прежних версий кончается раньше
                     ents[id].ver = r.ver;
                     ents[id].seq = r.seq;
                 }

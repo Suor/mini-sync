@@ -6,6 +6,8 @@ pub const FILE: u8 = 1;
 pub const DIR: u8 = 2;
 pub const LINK: u8 = 3;
 pub const OTHER: u8 = 4;
+/// Бит в `mode`: содержимое сменилось при тех же размере и mtime, верить им нельзя.
+pub const SWAPPED: u16 = 0x8000;
 
 pub struct Fd(pub i32);
 
@@ -21,6 +23,8 @@ pub struct Meta {
     pub mode: u16,
     pub size: u64,
     pub mtime: i64,
+    /// Только у файла, 0 — неизвестен.
+    pub ino: u64,
 }
 
 pub fn c(p: &[u8]) -> CString {
@@ -67,6 +71,7 @@ fn meta(st: &libc::stat) -> Meta {
         mode: if kind == LINK { 0o777 } else { (st.st_mode & 0o777) as u16 },
         size: if file { st.st_size as u64 } else { 0 },
         mtime: if file { st.st_mtime * 1_000_000_000 + st.st_mtime_nsec } else { 0 },
+        ino: if file { st.st_ino } else { 0 },
     }
 }
 

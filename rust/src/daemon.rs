@@ -2,7 +2,7 @@
 use crate::Config;
 use crate::index::*;
 use crate::rules::Rules;
-use crate::sys::{self, DIR, FILE, Fd, LINK, Meta, OTHER, c, is};
+use crate::sys::{self, DIR, FILE, Fd, LINK, Meta, OTHER, SWAPPED, c, is};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result, Write};
@@ -399,7 +399,7 @@ impl Daemon {
         }
     }
 
-    fn observe(&mut self, id: u32, m: Meta, dir: i32, name: &CStr) {
+    fn observe(&mut self, id: u32, mut m: Meta, dir: i32, name: &CStr) {
         let e = self.ix.e[id as usize];
         if m.kind == DIR && e.kind == DIR && e.state == DEAD {
             // Удалённый пиром каталог остаётся на диске из-за игнорируемого внутри; оживит его только новое содержимое.
@@ -408,8 +408,17 @@ impl Daemon {
         }
         let target = if m.kind == LINK { sys::readlinkat(dir, name).unwrap_or_default() } else { vec![] };
         if e.state == LIVE {
-            if self.ix.meta(id) == m && self.ix.target(id) == target {
+            let was = self.ix.meta(id);
+            let new = was.ino == 0 && m.ino != 0;
+            if (Meta { ino: if new { m.ino } else { was.ino }, ..was }) == m && self.ix.target(id) == target {
+                if new {
+                    self.ix.e[id as usize].ino = m.ino;
+                    self.journal.entry(&self.ix, id);
+                }
                 return;
+            }
+            if m.kind == FILE && (was.size, was.mtime) == (m.size, m.mtime) && (was.ino != m.ino || e.mode & SWAPPED != 0) {
+                m.mode |= SWAPPED;
             }
             if e.kind == DIR && m.kind != DIR {
                 for c in self.ix.children(id) {
@@ -784,7 +793,7 @@ impl Daemon {
         // Целые секунды во mtime ставят распаковщики: у разных файлов он может совпасть, такие сверит запрос.
         let same = match (e.state == DEAD, dead) {
             (true, true) => true,
-            (false, false) => mine == m && self.ix.target(id) == target && (m.kind != FILE || m.mtime % 1_000_000_000 != 0),
+            (false, false) => mine == Meta { ino: mine.ino, ..m } && self.ix.target(id) == target && (m.kind != FILE || m.mtime % 1_000_000_000 != 0),
             _ => false,
         };
         if same {
@@ -942,7 +951,7 @@ impl Daemon {
                 sys::check(unsafe { libc::symlinkat(to.as_ptr(), dir.0, tmp.as_ptr()) })?;
                 self.place(n, &dir, &tmp).inspect_err(|_| drop(sys::unlinkat(dir.0, &tmp, 0)))
             }
-            _ if e.state == LIVE && e.kind == FILE && (e.size, e.mtime) == (m.size, m.mtime) && m.mtime % 1_000_000_000 != 0 => {
+            _ if e.state == LIVE && e.kind == FILE && (e.size, e.mtime) == (m.size, m.mtime) && m.mtime % 1_000_000_000 != 0 && m.mode & SWAPPED == 0 => {
                 self.restamp(n)
             }
             _ => self.ask(n),
@@ -961,6 +970,7 @@ impl Daemon {
         self.untouched(id, dir.0, &name)?;
         sys::chmodat(dir.0, &name, m.mode)?;
         sys::utimeat(dir.0, &name, m.mtime)?;
+        self.needs[n].m.ino = self.ix.meta(id).ino;
         self.landed(n);
         Ok(())
     }
@@ -1261,6 +1271,7 @@ impl Daemon {
         sys::set_meta(t.file.0, m.mode, m.mtime)?;
         // Запись начинается сразу, чтобы fsync пачки не ждал каждый файл отдельно.
         unsafe { libc::sync_file_range(t.file.0, 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
+        self.needs[t.need].m.ino = sys::fstat(t.file.0)?.ino;
         self.needs[t.need].st = St::Ready;
         self.ready_bytes += m.size;
         self.ready.push(t);
@@ -1280,7 +1291,7 @@ impl Daemon {
             return Ok(());
         }
         if e.state == LIVE && e.kind == FILE && e.size == m.size {
-            if e.mtime == m.mtime {
+            if e.mtime == m.mtime && m.mode & SWAPPED == 0 {
                 return Ok(());
             }
             if self.hash_file(id)?.first().is_none_or(|&h| h == xxh64(bytes, 0)) {

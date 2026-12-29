@@ -109,6 +109,7 @@ void set_entry(u32 id, u8 state, Meta m, const char *target, size_t len) {
     e->mode = m.mode;
     e->size = m.size;
     e->mtime = m.mtime;
+    e->ino = m.ino;
     if (m.kind == K_LINK && state == LIVE) {
         e->size = len;
         e->mtime = add_name(target, len);
@@ -119,7 +120,7 @@ void set_entry(u32 id, u8 state, Meta m, const char *target, size_t len) {
 Meta meta_of(u32 id) {
     Entry *e = &ents[id];
     bool link = e->kind == K_LINK && e->state != DEAD;
-    return (Meta){ link ? 0 : e->size, link ? 0 : e->mtime, e->mode, e->kind };
+    return (Meta){ link ? 0 : e->size, link ? 0 : e->mtime, e->mode & ~SWAPPED, e->kind, e->kind == K_FILE ? e->ino : 0 };
 }
 
 void encode(Buf *out, u32 id) {
@@ -149,6 +150,7 @@ Rec get_rec(Cur *c) {
     r.m.mode = get16(c);
     r.m.size = get64(c);
     r.m.mtime = get64(c);
+    r.m.ino = 0;
     r.ver[0] = get32(c);
     r.ver[1] = get32(c);
     r.seq = get64(c);
@@ -195,6 +197,7 @@ static void log_pair(u8 kind, u64 a, u64 b) {
 void log_entry(u32 id) {
     size_t at = seal('E');
     encode(&jbuf, id);
+    put64(&jbuf, ents[id].ino);
     sealed(at);
 }
 
@@ -289,6 +292,7 @@ void open_journal(const char *path) {
             map[nmap++] = f;
         } else {
             Rec r = get_rec(&b);
+            if (left(&b)) r.m.ino = get64(&b); // журнал прежних версий кончается раньше
             last_seq = max(last_seq, r.seq);
             i64 root = r.folder < nmap ? map[r.folder] : -1;
             if (root < 0 || r.path_len >= PATH) continue;

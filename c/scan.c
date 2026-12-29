@@ -134,7 +134,17 @@ static void observe(u32 id, Meta m, int dir, const char *name) {
     char target[PATH] = "";
     ssize_t n = m.kind == K_LINK ? max(readlinkat(dir, name, target, sizeof target), 0) : 0;
     if (e->state == LIVE) {
-        if (same_meta(meta_of(id), m) && same_target(id, target, n)) return;
+        Meta was = meta_of(id);
+        bool new = !was.ino && m.ino;
+        if (new) was.ino = m.ino;
+        if (same_meta(was, m) && same_target(id, target, n)) {
+            if (new) {
+                e->ino = m.ino;
+                log_entry(id);
+            }
+            return;
+        }
+        if (m.kind == K_FILE && was.size == m.size && was.mtime == m.mtime && (was.ino != m.ino || e->mode & SWAPPED)) m.mode |= SWAPPED;
         if (e->kind == K_DIR && m.kind != K_DIR) {
             bury_children(id);
             unwatch(id);

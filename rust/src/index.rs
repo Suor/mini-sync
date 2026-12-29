@@ -1,5 +1,5 @@
 //! Дерево всех папок в плоских массивах и его журнал на диске.
-use crate::sys::{DIR, LINK, Meta};
+use crate::sys::{DIR, FILE, LINK, Meta, SWAPPED};
 use std::fs::File;
 use std::io::{Error, Result, Write};
 use std::path::PathBuf;
@@ -20,6 +20,7 @@ pub struct Entry {
     /// У симлинка `size` и `mtime` — длина и место цели в `names`; у удалённого `mtime` — время удаления.
     pub size: u64,
     pub mtime: i64,
+    pub ino: u64,
     /// 0 — пир уже знает эту версию.
     pub seq: u64,
     pub ver: [u32; 2],
@@ -140,6 +141,7 @@ impl Index {
         self.e.push(Entry {
             size: 0,
             mtime: 0,
+            ino: 0,
             seq: 0,
             ver: [0, 0],
             parent,
@@ -245,7 +247,7 @@ impl Index {
             self.names.extend(target);
         }
         let e = &mut self.e[id as usize];
-        (e.state, e.kind, e.mode, e.size, e.mtime) = (state, m.kind, m.mode, size, mtime);
+        (e.state, e.kind, e.mode, e.size, e.mtime, e.ino) = (state, m.kind, m.mode, size, mtime, m.ino);
     }
 
     /// То же, что вернёт `statat`, если файл на диске не трогали.
@@ -254,9 +256,10 @@ impl Index {
         let link = e.kind == LINK && e.state != DEAD;
         Meta {
             kind: e.kind,
-            mode: e.mode,
+            mode: e.mode & !SWAPPED,
             size: if link { 0 } else { e.size },
             mtime: if link { 0 } else { e.mtime },
+            ino: if e.kind == FILE { e.ino } else { 0 },
         }
     }
 
@@ -332,7 +335,8 @@ impl Journal {
                     let Some(root) = names[rec.folder as usize] else { continue };
                     let id = ix.intern_path(root, &rec.path);
                     live += (ix.e[id as usize].state == ABSENT) as usize * body.len();
-                    ix.set(id, rec.state, rec.meta(), &rec.target);
+                    // Журнал прежних версий кончается раньше.
+                    ix.set(id, rec.state, Meta { ino: b.u64().unwrap_or(0), ..rec.meta() }, &rec.target);
                     let e = &mut ix.e[id as usize];
                     (e.ver, e.seq) = (rec.ver, rec.seq);
                 }
@@ -347,7 +351,10 @@ impl Journal {
     }
 
     pub fn entry(&mut self, ix: &Index, id: u32) {
-        seal(&mut self.buf, b'E', |b| ix.encode(b, id));
+        seal(&mut self.buf, b'E', |b| {
+            ix.encode(b, id);
+            b.extend(ix.e[id as usize].ino.to_le_bytes());
+        });
     }
 
     fn head(&mut self) {
@@ -426,6 +433,6 @@ impl Journal {
 
 impl Record {
     pub fn meta(&self) -> Meta {
-        Meta { kind: self.kind, mode: self.mode, size: self.size, mtime: self.mtime }
+        Meta { kind: self.kind, mode: self.mode, size: self.size, mtime: self.mtime, ino: 0 }
     }
 }

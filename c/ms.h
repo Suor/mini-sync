@@ -32,7 +32,15 @@ enum { E_CHANGED = -1001, E_STOPPED = -1002, E_PEER = -1003, E_WAIT = -1004, E_N
 // ---- sys.c ----
 
 enum { K_FILE = 1, K_DIR, K_LINK, K_OTHER };
-typedef struct { u64 size; i64 mtime; u16 mode; u8 kind; } Meta;
+// Бит в mode: содержимое сменилось при тех же размере и mtime, верить им нельзя.
+#define SWAPPED 0x8000
+typedef struct {
+    u64 size;
+    i64 mtime;
+    u16 mode;
+    u8 kind;
+    u64 ino; // только у файла, 0 — неизвестен
+} Meta;
 
 // Растущий массив: адреса зарезервированы сразу, поэтому указатели внутрь не портятся, а память занимает только записанное.
 typedef struct { u8 *p; size_t len; } Buf;
@@ -99,6 +107,7 @@ typedef struct {
     // У симлинка size и mtime — длина и место цели в names; у удалённого mtime — время удаления.
     u64 size;
     i64 mtime;
+    u64 ino;
     u64 seq; // 0 — пир уже знает эту версию
     u32 ver[2];
     u32 parent, next, child, name;

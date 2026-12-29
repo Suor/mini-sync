@@ -355,6 +355,31 @@ def test_git_repo(pair):
     assert git(b, "status", "--porcelain", "src") == ""
 
 
+def test_file_replaced_by_its_double(pair):
+    a, b = pair.a.dir, pair.b.dir
+    stamp = 1_700_000_000_123_456_789
+
+    def put(name, text):
+        (a / name).write_text(text)
+        os.utime(a / name, ns=(stamp, stamp))
+
+    for name, text in (("live", "aaaa"), ("live2", "bbbb"), ("off", "cccc"), ("off2", "dddd"), ("same", "eeee"), ("same2", "eeee")):
+        put(name, text)
+    pair.start()
+    (a / "live2").rename(a / "live")
+    (a / "same2").rename(a / "same")
+    pair.sync(lambda: not (b / "live2").exists() and not (b / "same2").exists())
+    pair.a.stop()
+    (a / "off2").rename(a / "off")
+    pair.a.start()
+    pair.sync(lambda: not (b / "off2").exists())
+    (a / "live").chmod(0o600)
+    pair.sync(lambda: (b / "live").stat().st_mode & 0o777 == 0o600)
+    assert [(b / n).read_text() for n in ("live", "off", "same")] == ["bbbb", "dddd", "eeee"]
+    # Замены: live, off; остальное — удалённые по имени, same остался на месте.
+    assert pair.b.archived() == [b"aaaa", b"bbbb", b"cccc", b"dddd", b"eeee"]
+
+
 def test_closed_file_goes_without_pause(pair):
     a, b = pair.a.dir, pair.b.dir
     write(a / "d/known", b"1")

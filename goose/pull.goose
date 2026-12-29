@@ -77,7 +77,8 @@ fn plan(id: u32, dead: bool, m: Meta, r: u32[2], target: const u8[:]) -> u8 {
     let l = e.ver;
     if e.state == HIDDEN || r[0] <= l[0] && r[1] <= l[1] { return SKIP; }
     if e.state == ABSENT { return TAKE; }
-    let mine = meta_of(id);
+    var mine = meta_of(id);
+    mine.ino = m.ino;
     if e.state == DEAD && dead { return ADOPT; }
     // Целые секунды во mtime ставят распаковщики: у разных файлов он может совпасть, такие сверит запрос.
     if e.state == LIVE && !dead && mine == m && target_of(id) == target && (m.kind != FILE || m.mtime % SECOND != 0) {
@@ -363,6 +364,7 @@ fn restamp(n: i64) -> i64 {
     var r = untouched(d.id, dir, name);
     if r == 0 { r = ms_chmod(dir, name, d.m.mode); }
     if r == 0 { r = ms_utime(dir, name, d.m.mtime); }
+    d.m.ino = ents[d.id].ino;
     return if r < 0 { r } else { landed(n) };
 }
 
@@ -377,7 +379,7 @@ fn start(n: i64) -> i64 {
     if d.m.kind == DIR { return put_dir(n, what == CONFLICT); }
     if d.m.kind == LINK { return put_link(n); }
     let e .= ents[d.id];
-    if e.state == LIVE && e.kind == FILE && e.size == d.m.size && e.mtime == d.m.mtime && d.m.mtime % SECOND != 0 {
+    if e.state == LIVE && e.kind == FILE && e.size == d.m.size && e.mtime == d.m.mtime && d.m.mtime % SECOND != 0 && d.m.mode & SWAPPED == 0 {
         return restamp(n);
     }
     ask(n);
@@ -519,8 +521,11 @@ fn on_end(n: i64, ok: bool) -> i64 {
 
 fn arrived(n: i64) -> i64 {
     let d .= needs[n];
-    let r = ms_set_meta(temp.fd, d.m.mode, d.m.mtime);
+    var r = ms_set_meta(temp.fd, d.m.mode, d.m.mtime);
+    var m = Meta { .. };
+    if r == 0 { r = ms_fstat(temp.fd, m); }
     if r < 0 { return r; }
+    d.m.ino = m.ino;
     // Запись начинается сразу, чтобы fsync пачки не ждал каждый файл отдельно.
     ms_start_write(temp.fd);
     d.st = READY;
@@ -546,7 +551,7 @@ fn on_content(id: u32, v0: u32, v1: u32, bytes: const u8[:]) {
     if d.st != IDLE || d.dead || d.ver[0] != v0 || d.ver[1] != v1 || d.m.kind != FILE || d.m.size != bytes.len || bytes.len > BLOCK { return; }
     if ready.len >= BATCH || folders[root_of(id)].stopped { return; }
     if e.state == LIVE && e.kind == FILE && e.size == bytes.len {
-        if e.mtime == d.m.mtime { return; }
+        if e.mtime == d.m.mtime && d.m.mode & SWAPPED == 0 { return; }
         if holds(id, bytes) {
             restamp(n);
             drop_dir();

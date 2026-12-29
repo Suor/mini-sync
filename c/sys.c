@@ -110,11 +110,11 @@ const char *reason(i64 e) {
     return strerror(-e);
 }
 
-bool same_meta(Meta a, Meta b) { return a.kind == b.kind && a.mode == b.mode && a.size == b.size && a.mtime == b.mtime; }
+bool same_meta(Meta a, Meta b) { return a.kind == b.kind && a.mode == b.mode && a.size == b.size && a.mtime == b.mtime && a.ino == b.ino; }
 
 static Meta to_meta(const struct stat *st) {
     mode_t t = st->st_mode & S_IFMT;
-    if (t == S_IFREG) return (Meta){ st->st_size, st->st_mtim.tv_sec * SECOND + st->st_mtim.tv_nsec, st->st_mode & 0777, K_FILE };
+    if (t == S_IFREG) return (Meta){ st->st_size, st->st_mtim.tv_sec * SECOND + st->st_mtim.tv_nsec, st->st_mode & 0777, K_FILE, st->st_ino };
     if (t == S_IFLNK) return (Meta){ .mode = 0777, .kind = K_LINK };
     return (Meta){ .mode = st->st_mode & 0777, .kind = t == S_IFDIR ? K_DIR : K_OTHER };
 }

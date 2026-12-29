@@ -44,6 +44,7 @@ static int plan(u32 id, bool dead, Meta m, const u32 *r, const char *target, siz
     if (e->state == HIDDEN || r[0] <= l[0] && r[1] <= l[1]) return SKIP;
     if (e->state == ABSENT) return TAKE;
     Meta mine = meta_of(id);
+    m.ino = mine.ino;
     if (e->state == DEAD && dead) return ADOPT;
     // Целые секунды во mtime ставят распаковщики: у разных файлов он может совпасть, такие сверит запрос.
     if (e->state == LIVE && !dead && same_meta(mine, m) && same_target(id, target, len) && (m.kind != K_FILE || m.mtime % SECOND)) return ADOPT;
@@ -349,6 +350,7 @@ static i64 restamp(Need *d) {
     i64 r = untouched(d->id, dir, name);
     if (!r) r = R(fchmodat(dir, name, d->m.mode, 0));
     if (!r) r = set_mtime(dir, name, d->m.mtime);
+    d->m.ino = ents[d->id].ino;
     return r ? r : landed(d);
 }
 
@@ -417,7 +419,7 @@ static i64 start(Need *d) {
     if (d->m.kind == K_DIR) return put_dir(d, what == CONFLICT);
     if (d->m.kind == K_LINK) return put_link(d);
     Entry *e = &ents[d->id];
-    if (e->state == LIVE && e->kind == K_FILE && e->size == d->m.size && e->mtime == d->m.mtime && d->m.mtime % SECOND) return restamp(d);
+    if (e->state == LIVE && e->kind == K_FILE && e->size == d->m.size && e->mtime == d->m.mtime && d->m.mtime % SECOND && !(d->m.mode & SWAPPED)) return restamp(d);
     ask(d);
     return 0;
 }
@@ -469,7 +471,10 @@ void on_data(u32 n, i64 off, const u8 *p, size_t len) {
 
 static i64 arrived(Need *d) {
     i64 r = set_meta(temp.fd, d->m);
+    Meta m;
+    if (!r) r = stat_fd(temp.fd, &m);
     if (r) return r;
+    d->m.ino = m.ino;
     // Запись начинается сразу, чтобы fsync пачки не ждал каждый файл отдельно.
     sync_file_range(temp.fd, 0, 0, SYNC_FILE_RANGE_WRITE);
     d->st = READY;
@@ -518,7 +523,7 @@ void on_content(u32 id, u32 v0, u32 v1, const u8 *p, size_t len) {
     if (d->st != IDLE || d->dead || d->ver[0] != v0 || d->ver[1] != v1 || d->m.kind != K_FILE || d->m.size != len || len > BLOCK) return;
     if (nready >= BATCH || folders[root_of(id)].stopped) return;
     if (e->state == LIVE && e->kind == K_FILE && e->size == len) {
-        if (e->mtime == d->m.mtime) return;
+        if (e->mtime == d->m.mtime && !(d->m.mode & SWAPPED)) return;
         if (holds(id, p, len)) {
             restamp(d);
             drop_dir();

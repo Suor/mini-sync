@@ -1,7 +1,10 @@
 import std;
 import os;
 
-struct Meta { size: u64 = 0, mtime: i64 = 0, mode: u16 = 0, kind: u8 = 0 }
+// ino — только у файла, 0 — неизвестен.
+struct Meta { size: u64 = 0, mtime: i64 = 0, ino: u64 = 0, mode: u16 = 0, kind: u8 = 0 }
+// Бит в mode: содержимое сменилось при тех же размере и mtime, верить им нельзя.
+const SWAPPED: u16 = 0x8000;
 struct PollFd { fd: i32, events: i16, revents: i16 = 0 }
 
 const FILE: u8 = 1;

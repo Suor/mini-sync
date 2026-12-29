@@ -20,7 +20,7 @@
 #include <unistd.h>
 
 typedef struct { uint8_t *data; int64_t len; } S;
-typedef struct __attribute__((packed)) { uint64_t size; int64_t mtime; uint16_t mode; uint8_t kind; } Meta;
+typedef struct __attribute__((packed)) { uint64_t size; int64_t mtime; uint64_t ino; uint16_t mode; uint8_t kind; } Meta;
 
 #define NS 1000000000LL
 #define R(x) ({ int64_t r_ = (x); r_ < 0 ? -(int64_t)errno : r_; })
@@ -32,6 +32,7 @@ static void meta(const struct stat *st, Meta *m) {
     m->mode = m->kind == 3 ? 0777 : st->st_mode & 0777;
     m->size = m->kind == 1 ? st->st_size : 0;
     m->mtime = m->kind == 1 ? st->st_mtim.tv_sec * NS + st->st_mtim.tv_nsec : 0;
+    m->ino = m->kind == 1 ? st->st_ino : 0;
 }
 
 // Открывает каталог rel внутри root, не проходя по симлинкам ниже корня.

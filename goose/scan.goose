@@ -157,7 +157,7 @@ recursive fn hide(id: u32, deep: bool) {
 fn revive(start: u32) {
     var id = start;
     while ents[id].state == DEAD {
-        set_entry(id, LIVE, Meta { size: 0, mtime: 0, mode: ents[id].mode, kind: DIR }, "");
+        set_entry(id, LIVE, Meta { mode: ents[id].mode, kind: DIR, .. }, "");
         bump(id);
         id = ents[id].parent;
     }
@@ -171,14 +171,26 @@ fn observe(id: u32, m: Meta, dir: i32, name: const u8[:]) {
         return;
     }
     let n = if m.kind == LINK { max(ms_readlink(dir, name, link_buf), 0) } else { 0 };
+    var swapped = false;
     if e.state == LIVE {
-        if meta_of(id) == m && target_of(id) == link_buf[..n] { return; }
+        var was = meta_of(id);
+        let new = was.ino == 0 && m.ino != 0;
+        if new { was.ino = m.ino; }
+        if was == m && target_of(id) == link_buf[..n] {
+            if new {
+                e.ino = m.ino;
+                log_entry(id);
+            }
+            return;
+        }
+        swapped = m.kind == FILE && was.size == m.size && was.mtime == m.mtime && (was.ino != m.ino || e.mode & SWAPPED != 0);
         if e.kind == DIR && m.kind != DIR {
             bury_children(id);
             unwatch(id);
         }
     }
     set_entry(id, LIVE, m, link_buf[..n]);
+    if swapped { e.mode |= SWAPPED; }
     bump(id);
 }
 
