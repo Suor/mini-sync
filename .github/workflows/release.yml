@@ -1,0 +1,51 @@
+name: release
+
+on:
+  push:
+    tags: ["[0-9]*"]
+  workflow_dispatch:  # build and test only
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches the version
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"$GITHUB_REF_NAME\"" rust/Cargo.toml
+      - run: rustup update stable && rustup default stable && rustup target add "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET" --manifest-path rust/Cargo.toml
+      - run: make -C c
+      - run: pipx install pytest
+      - name: Test
+        run: RUST_BIN="$PWD/rust/target/$TARGET/release/mini-sync" test/run -k "not goose"
+      - name: Pack
+        run: |
+          cp rust/target/$TARGET/release/mini-sync .
+          tar czf mini-sync-${{ matrix.arch }}-linux.tar.gz mini-sync LICENSE README.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.arch }}
+          path: mini-sync-*.tar.gz
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: sha256sum mini-sync-*.tar.gz > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes mini-sync-*.tar.gz SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
