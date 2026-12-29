@@ -7,7 +7,7 @@ All three do the same, share the config and the protocol, and any two can be pai
 are kept for comparison.
 
 An edited file arrives 10 or more times faster than with Syncthing or Mutagen, on a good network hundreds of times. It takes
-13 to 22 times less memory. With many files it takes 20 to 70 times less CPU than Syncthing and 2 to 5 times less than
+13 to 22 times less memory. With many files it takes 20 to 70 times less CPU than Syncthing and 3 to 5 times less than
 Mutagen, see [Measurements](#measurements).
 
 ## Installing
@@ -133,7 +133,7 @@ Simulated networks, seconds, medians. Syncthing waits 10 s after a change by def
 | Far, poor: one edit | 0.18 | 0.18 | 0.18 | 2.76 | 2.50 |
 | Far, poor: 8 MB file | 8.53 | 8.38 | 8.35 | 58.5 | 102 |
 | CPU for a first sync of 1500 files, both sides | 0.6–0.7 | 0.5 | 0.5–0.7 | 46.4 | 2.5–2.7 |
-| CPU for 500 files, both sides | 0.04 | 0.03 | 0.03 | 1.14 | 0.13 |
+| CPU for 500 files, both sides | 0.03 | 0.03 | 0.03 | 1.14 | 0.13 |
 | RSS, 10,000 files | 7 MB | 7 MB | 7 MB | 155 MB | 92 MB |
 
 Good is 300 Mbit/s near and 50 far with no loss, poor is 20 and 10 Mbit/s with 1% and 2% of packets lost; far is 300 ms away.

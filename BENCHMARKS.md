@@ -74,9 +74,9 @@ CPU, seconds of both sides, near and good:
 
 | | Rust | Goose | C | Syncthing | Mutagen |
 |---|---|---|---|---|---|
-| 500 files, 4 MB | 0.039 | 0.026 | 0.026 | 1.143 | 0.125 |
-| 3000 files, 14 MB | 0.174 | 0.119 | 0.132 | 4.594 | 0.382 |
-| New 8 MB file | 0.058 | 0.028 | 0.027 | 0.141 | 0.130 |
+| 500 files, 4 MB | 0.025 | 0.026 | 0.026 | 1.143 | 0.125 |
+| 3000 files, 14 MB | 0.112 | 0.119 | 0.132 | 4.594 | 0.382 |
+| New 8 MB file | 0.027 | 0.028 | 0.027 | 0.141 | 0.130 |
 
 ## On a distant and poor link
 

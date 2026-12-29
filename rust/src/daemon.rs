@@ -112,7 +112,9 @@ struct Peer {
     connected: bool,
     incoming: bool,
     hello: bool,
+    /// Длина держится отдельно: укороченный буфер пришлось бы обнулять перед каждым чтением.
     inb: Vec<u8>,
+    in_len: usize,
     out: Vec<u8>,
     head: usize,
     epoch: u64,
@@ -136,6 +138,7 @@ impl Peer {
             incoming: connected,
             hello: false,
             inb: vec![],
+            in_len: 0,
             out: vec![],
             head: 0,
             epoch: 0,
@@ -1436,8 +1439,8 @@ impl Daemon {
     }
 
     fn receive_all(&mut self) -> Result<()> {
-        let mut inb = std::mem::take(&mut self.peer.as_mut().unwrap().inb);
-        let mut len = inb.len();
+        let p = self.peer.as_mut().unwrap();
+        let (mut inb, mut len) = (std::mem::take(&mut p.inb), p.in_len);
         let mut total = 0;
         let mut eof = None;
         while total < 4 << 20 && eof.is_none() {
@@ -1468,14 +1471,14 @@ impl Daemon {
             inb.copy_within(at..len, 0);
             len -= at;
         }
-        inb.truncate(len);
-        if len == 0 && inb.capacity() > 1 << 20 {
+        if len == 0 && inb.len() > 1 << 20 {
             inb = vec![];
         }
         if let Some(e) = eof {
             return Err(e);
         }
-        self.peer.as_mut().unwrap().inb = inb;
+        let p = self.peer.as_mut().unwrap();
+        (p.inb, p.in_len) = (inb, len);
         Ok(())
     }
 
