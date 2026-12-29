@@ -9,6 +9,8 @@
 void *reserve(size_t size) {
     void *p = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) die("out of memory");
+    // Ядро отдаёт большую страницу целиком, а таблицы заняты далеко не полностью.
+    madvise(p, size, MADV_NOHUGEPAGE);
     return p;
 }
 
