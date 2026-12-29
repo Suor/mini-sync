@@ -396,7 +396,10 @@ static void ask(Need *d) {
     d->resume = partial.fd >= 0 && partial.id == d->id && hash_blocks(partial.fd, d->m.size, &outb);
     if (!d->resume && src != NIL) {
         u64 size = ents[src].size;
-        if ((size == d->m.size || min(size, d->m.size) > BLOCK) && hash_file(src, &outb)) d->src = src;
+        if ((size == d->m.size || min(size, d->m.size) > BLOCK) && hash_file(src, &outb)) {
+            d->src = src;
+            d->src_m = meta_of(src);
+        }
     }
     end_frame(at);
     d->st = ASKED;
@@ -419,17 +422,20 @@ static i64 start(Need *d) {
     return 0;
 }
 
-static i64 fill_temp(int fd, u32 src, u64 size) {
-    if (src != NIL) {
-        int old = open_same(src);
+static i64 fill_temp(int fd, const Need *d) {
+    if (d->src != NIL) {
+        int old = open_same(d->src);
         if (old < 0) return old;
-        i64 r = copy_data(old, fd, min(ents[src].size, size));
+        i64 r = copy_data(old, fd, min(d->src_m.size, d->m.size));
         Meta m;
-        if (!r && (stat_fd(old, &m) || !same_meta(m, meta_of(src)))) r = E_CHANGED;
+        if (!r && (stat_fd(old, &m) || !same_meta(m, d->src_m))) {
+            mark_dirty(d->src);
+            r = E_CHANGED;
+        }
         close(old);
         if (r) return r;
     }
-    return R(ftruncate(fd, size));
+    return R(ftruncate(fd, d->m.size));
 }
 
 static i64 make_temp(Need *d) {
@@ -447,7 +453,7 @@ static i64 make_temp(Need *d) {
     int fd = R(openat(dir, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     if (fd < 0) return fd;
     temp = (Temp){ d - needs, fd };
-    return fill_temp(fd, d->src, d->m.size);
+    return fill_temp(fd, d);
 }
 
 void on_data(u32 n, i64 off, const u8 *p, size_t len) {
@@ -476,7 +482,7 @@ static i64 arrived(Need *d) {
 static i64 end_file(Need *d, bool ok) {
     if (!ok) return E_PEER;
     if (temp.fd < 0) {
-        if (d->src == d->id && ents[d->id].size == d->m.size) return restamp(d);
+        if (d->src == d->id && same_meta(meta_of(d->id), d->src_m) && d->src_m.size == d->m.size) return restamp(d);
         i64 r = make_temp(d);
         if (r) return r;
     }
@@ -530,6 +536,13 @@ void on_content(u32 id, u32 v0, u32 v1, const u8 *p, size_t len) {
     drop_dir();
 }
 
+// Содержимое id обещано запросу, который ещё ждёт ответа.
+static bool used(u32 id, u32 first) {
+    for (u32 i = first; i < next_need; i++)
+        if (needs[i].st == ASKED && needs[i].src == id) return true;
+    return false;
+}
+
 // Ставит принятое на место; внутри git — только то, перед чем уже ничего не ждут.
 static void commit(void) {
     if (!nready) return;
@@ -540,7 +553,7 @@ static void commit(void) {
     ready_bytes = 0;
     for (u32 i = 0; i < nready; i++) {
         const Need *d = &needs[ready[i].need];
-        if (ready[i].need < first || !in_git(d->id)) {
+        if (!used(d->id, first) && (ready[i].need < first || !in_git(d->id))) {
             ready[n++] = ready[i];
         } else {
             rest[nrest++] = ready[i];

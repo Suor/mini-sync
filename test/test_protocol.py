@@ -209,3 +209,51 @@ def test_content_without_request(node):
     while (got := p.next(CONTENT)[1])[10:16] != text(b"mine"):
         pass
     assert got[16:] == b"here"
+
+
+def test_source_replaced_while_asked(node):
+    node.start()
+    p = Peer(node.port)
+    body = os.urandom(200_000)
+    p.file(b"log", len(body), 5 * SEC + 1, 9)
+    t = p.token()
+    p.data(t, 0, body)
+    p.end(t)
+    until(lambda: (node.dir / "log").exists())
+    # log → log.1, и сразу новый log.
+    p.entry(b"log", 0, 6 * SEC + 1, 10, DEAD)
+    p.entry(b"log", 3, 6 * SEC + 1, 11)
+    p.entry(b"log.1", len(body), 5 * SEC + 1, 9)
+    p.content(b"log", 11, b"new")
+    p.synced()
+    p.end(p.token())
+    until(lambda: (node.dir / "log.1").exists() and (node.dir / "log").stat().st_size == 3)
+    assert (node.dir / "log.1").read_bytes() == body
+    assert (node.dir / "log").read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("last_block", [False, True])
+def test_source_edited_while_asked(node, last_block):
+    node.start()
+    p = Peer(node.port)
+    block, old, mine, theirs = 128 << 10, *(os.urandom(200_000) for _ in range(3))
+    p.file(b"f", len(old), 5 * SEC + 1, 9)
+    t = p.token()
+    p.data(t, 0, old)
+    p.end(t)
+    until(lambda: (node.dir / "f").exists())
+    p.file(b"f", len(theirs), 4_000_000_000 * SEC + 1, 10)
+    t = p.token()
+    (node.dir / "f").write_bytes(mine)
+    p.next(ENTRIES)
+    # Ответ на хеши прежнего содержимого.
+    if last_block:
+        p.data(t, block, theirs[block:])
+    p.end(t)
+    t = p.token()
+    p.data(t, 0, theirs[:block])
+    p.data(t, block, theirs[block:])
+    p.end(t)
+    until(lambda: len(list(node.dir.glob("f*"))) == 2)
+    assert (node.dir / "f").read_bytes() == theirs
+    assert [x.read_bytes() for x in node.dir.glob("f.sync-conflict-*")] == [mine]

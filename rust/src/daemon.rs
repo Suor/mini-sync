@@ -73,7 +73,8 @@ struct Need {
     st: St,
     err: String,
     /// Откуда взять совпавшие блоки: старая копия или файл, который пир переименовал.
-    src: Option<u32>,
+    /// `Meta` — с которой сняты хеши: только такая копия совпадёт с ответом.
+    src: Option<(u32, Meta)>,
     /// Блоки берутся из `partial`.
     resume: bool,
 }
@@ -1136,7 +1137,7 @@ impl Daemon {
             let size = self.ix.e[s as usize].size;
             if (size == m.size || size.min(m.size) > BLOCK as u64) && let Ok(h) = self.hash_file(s) {
                 hashes = h;
-                self.needs[n].src = src;
+                self.needs[n].src = Some((s, self.ix.meta(s)));
             }
         }
         let (root, path) = (self.ix.root(id) as u16, self.ix.path(id));
@@ -1192,10 +1193,11 @@ impl Daemon {
         let file = sys::openat(dir.0, &name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600)?;
         let t = Temp { need: n, file };
         let r = (|| {
-            if let Some(s) = src {
+            if let Some((s, was)) = src {
                 let old = self.open_file(s)?;
-                sys::copy(old.0, t.file.0, self.ix.e[s as usize].size.min(size))?;
-                if sys::fstat(old.0)? != self.ix.meta(s) {
+                sys::copy(old.0, t.file.0, was.size.min(size))?;
+                if sys::fstat(old.0)? != was {
+                    self.mark(s);
                     return Err(retry("изменился"));
                 }
             }
@@ -1242,7 +1244,7 @@ impl Daemon {
         }
         let m = self.needs[n].m;
         let id = self.needs[n].id;
-        if temp.is_none() && self.needs[n].src == Some(id) && self.ix.e[id as usize].size == m.size {
+        if temp.is_none() && self.needs[n].src == Some((id, self.ix.meta(id))) && self.ix.e[id as usize].size == m.size {
             let r = self.restamp(n);
             self.dir_cache = None;
             return r;
@@ -1302,9 +1304,12 @@ impl Daemon {
         self.pushed = false;
         let waits = |n: &Need| !n.dead && matches!(n.st, St::Idle | St::Asked | St::Broken);
         let first = self.needs.iter().position(waits).unwrap_or(self.needs.len());
+        // Содержимое, обещанное запросам, которые ещё ждут ответа.
+        let asked = self.needs.get(first..self.next).into_iter().flatten().filter(|n| n.st == St::Asked);
+        let used: Vec<u32> = asked.filter_map(|n| n.src).map(|(s, _)| s).collect();
         let (ready, rest) = std::mem::take(&mut self.ready).into_iter().partition(|t: &Temp| {
             let id = self.needs[t.need].id;
-            t.need < first || !self.in_git(id)
+            !used.contains(&id) && (t.need < first || !self.in_git(id))
         });
         let ready: Vec<Temp> = ready;
         self.ready = rest;

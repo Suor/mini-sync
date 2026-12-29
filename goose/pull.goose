@@ -32,6 +32,7 @@ struct Need {
     st: u8 = IDLE,
     err: i64 = 0,
     src: u32 = NIL, // откуда взять совпавшие блоки: старая копия или файл, который пир переименовал
+    src_m: Meta = Meta { .. }, // с которой сняты хеши: только такая копия совпадёт с ответом
     resume: bool = false, // блоки берутся из partial
 }
 struct Temp { need: i64, fd: i32 }
@@ -429,7 +430,10 @@ fn ask(n: i64) {
     d.resume = partial.fd >= 0 && partial.id == d.id && hash_blocks(partial.fd, d.m.size as! i64, hashes);
     if !d.resume && src != NIL {
         let size = ents[src].size;
-        if (size == d.m.size || min(size, d.m.size) > BLOCK) && hash_file(src, hashes) { d.src = src; }
+        if (size == d.m.size || min(size, d.m.size) > BLOCK) && hash_file(src, hashes) {
+            d.src = src;
+            d.src_m = meta_of(src);
+        }
     }
     let at = frame(REQUEST);
     put32(outb, n as! u32);
@@ -444,17 +448,20 @@ fn ask(n: i64) {
     asked_bytes += d.m.size as! i64;
 }
 
-fn fill_temp(fd: i32, src: u32, size: i64) -> i64 {
-    if src != NIL {
-        let old = open_same(src);
+fn fill_temp(fd: i32, d: Need&) -> i64 {
+    if d.src != NIL {
+        let old = open_same(d.src);
         if old < 0 { return old; }
         defer ms_close(old as! i32);
-        let r = ms_copy(old as! i32, fd, min(ents[src].size as! i64, size));
+        let r = ms_copy(old as! i32, fd, min(d.src_m.size, d.m.size) as! i64);
         if r < 0 { return r; }
         var m = Meta { .. };
-        if ms_fstat(old as! i32, m) < 0 || m != meta_of(src) { return E_CHANGED; }
+        if ms_fstat(old as! i32, m) < 0 || m != d.src_m {
+            mark_dirty(d.src);
+            return E_CHANGED;
+        }
     }
-    return ms_truncate(fd, size);
+    return ms_truncate(fd, d.m.size as! i64);
 }
 
 fn make_temp(n: i64) -> i64 {
@@ -473,7 +480,7 @@ fn make_temp(n: i64) -> i64 {
     let fd = ms_create(dir as! i32, temp_name(n));
     if fd < 0 { return fd; }
     let t = Temp { need: n, fd: fd as! i32 };
-    let r = fill_temp(t.fd, d.src, d.m.size as! i64);
+    let r = fill_temp(t.fd, d);
     if r < 0 { discard(t); } else { temp = t; }
     return r;
 }
@@ -503,7 +510,7 @@ fn on_end(n: i64, ok: bool) -> i64 {
         return 0;
     }
     if temp.fd < 0 {
-        if d.src == d.id && ents[d.id].size == d.m.size { return restamp(n); }
+        if d.src == d.id && meta_of(d.id) == d.src_m && d.src_m.size == d.m.size { return restamp(n); }
         let r = make_temp(n);
         if r < 0 { return r; }
     }
@@ -557,6 +564,14 @@ fn on_content(id: u32, v0: u32, v1: u32, bytes: const u8[:]) {
     drop_dir();
 }
 
+// Содержимое id обещано запросу, который ещё ждёт ответа.
+fn used(id: u32, first: i64) -> bool {
+    for i in first..next_need {
+        if needs[i].st == ASKED && needs[i].src == id { return true; }
+    }
+    return false;
+}
+
 // Ставит принятое на место; внутри git — только то, перед чем уже ничего не ждут.
 fn commit() {
     if ready.len == 0 { return; }
@@ -568,7 +583,7 @@ fn commit() {
     ready_bytes = 0;
     for t in ready {
         let id = needs[t.need].id;
-        if t.need < first || !in_git(id) {
+        if !used(id, first) && (t.need < first || !in_git(id)) {
             now.push(t);
         } else {
             rest.push(t);
