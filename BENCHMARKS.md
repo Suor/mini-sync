@@ -13,10 +13,70 @@ two runs, Syncthing 2.1.7 also has one of the day before. CPU is seconds of the 
 | 1000 edits | 2.3–2.4 s; CPU 0.3–0.4 | 2.4–2.5 s; CPU 0.3 | 2.3–2.6 s; CPU 0.3–0.4 | 13–20 s; CPU 7–23 |
 | Delay of a single edit | 0.02 s | 0.02–0.03 s | 0.01–0.03 s | 10 s |
 | New 512 MB file | 1.4–1.5 s; CPU 0.2 | 1.4–1.5 s; CPU 0.2 | 1.4 s; CPU 0.2 | 11 s; CPU 2.4–3.3 |
-| RSS of one side, peak | 8 MB | 8 MB | 9–23 MB | 160–225 MB |
+| RSS of one side, peak | 8 MB | 8 MB | 8–9 MB | 160–225 MB |
 
 10 s of Syncthing's last times is its default pause after a change. Its rescan took 2.3 s one day and about a minute the next,
 we did not find out why.
+
+## Four simulated networks
+
+2026-12-29, p1: both sides behind simulated delay, loss and a narrow channel, folders in memory, with `tcp_bbr`. Runs of our
+versions were interleaved, Syncthing and Mutagen were run separately. Seconds, medians and their 95% confidence intervals.
+Syncthing's pause is 1 s.
+
+Near, good: 3 ± 2 ms round trip, 300 Mbit/s, no loss. 21–99 runs of ours, 10–32 of the other two, commits aside.
+
+| | Rust | Goose | C | Syncthing | Mutagen |
+|---|---|---|---|---|---|
+| Edit of one file | 0.006 (0.006) | 0.006 (0.006) | 0.006 (0.006) | 2.27 (2.27) | 5.95 (5.81–6.23) |
+| Edit while 8 MB is in flight | 0.028 (0.028–0.031) | 0.028 (0.028–0.031) | 0.028 (0.028–0.031) | 2.27 (2.27) | 9.96 (9.96–9.97) |
+| 500 files, 4 MB | 0.12 (0.12–0.13) | 0.12 (0.12–0.13) | 0.13 (0.12–0.13) | 2.58 (2.53–2.62) | 6.26 (6.12–6.51) |
+| 3000 files, 14 MB | 0.40 (0.39–0.40) | 0.40 (0.39–0.40) | 0.40 (0.39–0.40) | 3.38 (3.33–3.53) | 6.58 (6.23–6.79) |
+| New 8 MB file | 0.27 (0.27) | 0.27 (0.27) | 0.27 (0.27) | 2.52 (2.52) | 6.22 (6.00–6.58) |
+| Git commit | 1.01 (1.01) | 1.01 (1.01–1.02) | 1.01 (1.01–1.03) | 2.31 (2.28–2.32) | 5.24 (3.90–6.61) |
+
+Near, poor: 15 ± 15 ms, 20 Mbit/s, 1% of packets lost. 27–213 runs of ours, 12–30 of the other two.
+
+| | Rust | Goose | C | Syncthing | Mutagen |
+|---|---|---|---|---|---|
+| Edit of one file | 0.018 (0.016–0.019) | 0.019 (0.018–0.019) | 0.019 (0.018–0.019) | 2.29 (2.29–2.30) | 5.84 (2.92–6.33) |
+| Edit while 8 MB is in flight | 0.20 (0.20–0.24) | 0.21 (0.20–0.23) | 0.23 (0.21–0.26) | 4.49 (4.00–5.36) | 9.20 (8.96–9.33) |
+| 500 files, 4 MB | 1.90 (1.84–1.94) | 1.84 (1.79–1.87) | 1.90 (1.84–1.94) | 5.19 (4.93–5.67) | 9.91 (9.40–10.8) |
+| 3000 files, 14 MB | 6.19 (6.12–6.35) | 6.15 (6.07–6.24) | 6.18 (6.11–6.30) | 11.5 (11.1–13.6) | 19.0 (18.0–20.4) |
+| New 8 MB file | 3.74 (3.68–3.83) | 3.71 (3.67–3.82) | 3.79 (3.70–3.87) | 7.26 (6.89–7.62) | 12.2 (10.7–13.1) |
+
+Far, good: 300 ± 20 ms, 50 Mbit/s, no loss. 32–314 runs of ours, 11–29 of the other two.
+
+| | Rust | Goose | C | Syncthing | Mutagen |
+|---|---|---|---|---|---|
+| Edit of one file | 0.16 (0.16) | 0.16 (0.16) | 0.16 (0.16) | 2.72 (2.71–2.73) | 6.01 (3.18–6.28) |
+| Edit while 8 MB is in flight | 0.24 (0.23–0.24) | 0.24 (0.23–0.24) | 0.24 (0.24) | 2.20 (2.01–5.90) | 8.10 (8.08–8.12) |
+| 500 files, 4 MB | 1.25 (1.25–1.27) | 1.26 (1.25–1.26) | 1.25 (1.24–1.26) | 5.85 (5.76–5.99) | 9.03 (8.38–9.40) |
+| 3000 files, 14 MB | 2.83 (2.81–2.87) | 2.81 (2.79–2.84) | 2.82 (2.80–2.85) | 10.2 (9.05–12.1) | 10.7 (10.2–11.2) |
+| New 8 MB file | 2.18 (2.18) | 2.18 (2.18) | 2.18 (2.18) | 6.18 (6.00–8.99) | 10.8 (9.62–14.5) |
+
+Far, poor: 320 ± 40 ms, 10 Mbit/s, 2% lost. 32–202 runs of ours, 2–9 of the other two.
+
+| | Rust | Goose | C | Syncthing | Mutagen |
+|---|---|---|---|---|---|
+| Edit of one file | 0.18 (0.17–0.18) | 0.18 (0.17–0.18) | 0.18 (0.18) | 2.76 (2.74–2.77) | 2.50 (1.90–10.7) |
+| Edit while 8 MB is in flight | 0.80 (0.64–0.83) | 0.77 (0.66–0.85) | 0.81 (0.72–0.86) | 60.7 (38.9–60.9) | 76.0 (67.1–106) |
+| 500 files, 4 MB | 4.56 (4.48–4.70) | 4.57 (4.46–4.64) | 4.50 (4.42–4.55) | 44.8 (44.0–54.8) | 55.0 (36.1–73.9) |
+| 3000 files, 14 MB | 13.2 (13.1–13.3) | 13.3 (13.2–13.4) | 13.2 (13.1–13.3) | 90.5 (64.0–93.8) | 129 (118–> 150) |
+| New 8 MB file | 8.53 (8.40–8.62) | 8.38 (8.17–8.51) | 8.35 (8.12–8.56) | 58.5 (46.5–94.6) | 102 (82.9–105) |
+
+Commits are to a repo not touched while 60 other files changed, 31–33 runs of ours, 23 of Syncthing and 40 of Mutagen. Changes
+inside `.git` wait for a second of silence in our versions, that is all of their 1.01 s. It keeps a ref from arriving before
+its objects, with Syncthing it did in 6 commits of 23. Mutagen watches only what changed recently and finds the rest by a scan
+every 10 s, so its commit takes 0.4 to 9.9 s here, and 0.08 s right after another one in the same repo.
+
+CPU, seconds of both sides, near and good:
+
+| | Rust | Goose | C | Syncthing | Mutagen |
+|---|---|---|---|---|---|
+| 500 files, 4 MB | 0.039 | 0.026 | 0.026 | 1.143 | 0.125 |
+| 3000 files, 14 MB | 0.174 | 0.119 | 0.132 | 4.594 | 0.382 |
+| New 8 MB file | 0.058 | 0.028 | 0.027 | 0.141 | 0.130 |
 
 ## On a distant and poor link
 

@@ -6,8 +6,9 @@ Folder sync between two laptops, written three times — in Rust, in [Goose](htt
 All three do the same, share the config and the protocol, and any two can be paired. The Rust one is released, the other two
 are kept for comparison.
 
-An edited file arrives 10 to 200 times faster than with Syncthing or Mutagen, on 4 to 70 times less CPU and 13 to 22 times
-less memory, see [Measurements](#measurements).
+An edited file arrives 10 or more times faster than with Syncthing or Mutagen, on a good network hundreds of times. It takes
+13 to 22 times less memory. With many files it takes 20 to 70 times less CPU than Syncthing and 2 to 5 times less than
+Mutagen, see [Measurements](#measurements).
 
 ## Installing
 
@@ -118,23 +119,27 @@ Commands: `run`, `status`, `list FOLDER`, `rescan`, and `check`, which shows wha
 
 ## Measurements
 
-Two laptops over Wi-Fi; seconds, medians. Syncthing waits 10 s after a change by default, here it is cut to 10 ms.
+Simulated networks, seconds, medians. Syncthing waits 10 s after a change by default, here it is cut to 1 s.
 
 | | Rust | Goose | C | Syncthing | Mutagen |
 |---|---|---|---|---|---|
-| Edit of one file | 0.03 | 0.03 | 0.03 | 1.30 | 7.3 |
-| 300 edits | 0.13 | 0.13 | 0.13 | 2.17 | 9.0 |
-| New 50 MB file | 1.9 | 1.9 | 2.1 | 4.4 | 9.3 |
-| First sync, 1500 files of 10,000 missing | 3.0 | 3.5 | 3.7 | 47.8 | 3.0 |
-| CPU spent on it, both sides | 0.6–0.7 | 0.5 | 0.5–0.7 | 46.4 | 2.5–2.7 |
-| RSS, the larger side | 7 MB | 7 MB | 7 MB | 155 MB | 92 MB |
+| Near, good: one edit | 0.006 | 0.006 | 0.006 | 2.27 | 5.95 |
+| Near, good: 8 MB file | 0.27 | 0.27 | 0.27 | 2.52 | 6.22 |
+| Near, good: git commit | 1.01 | 1.01 | 1.01 | 2.31 | 5.24 |
+| Near, poor: one edit | 0.018 | 0.019 | 0.019 | 2.29 | 5.84 |
+| Near, poor: 8 MB file | 3.74 | 3.71 | 3.79 | 7.26 | 12.2 |
+| Far, good: one edit | 0.16 | 0.16 | 0.16 | 2.72 | 6.01 |
+| Far, good: 8 MB file | 2.18 | 2.18 | 2.18 | 6.18 | 10.8 |
+| Far, poor: one edit | 0.18 | 0.18 | 0.18 | 2.76 | 2.50 |
+| Far, poor: 8 MB file | 8.53 | 8.38 | 8.35 | 58.5 | 102 |
+| CPU for a first sync of 1500 files, both sides | 0.6–0.7 | 0.5 | 0.5–0.7 | 46.4 | 2.5–2.7 |
+| CPU for 500 files, both sides | 0.04 | 0.03 | 0.03 | 1.14 | 0.13 |
+| RSS, 10,000 files | 7 MB | 7 MB | 7 MB | 155 MB | 92 MB |
 
-Far away and lossy: 320 ms round trip, 10 Mbit/s, 2% of packets lost.
+Good is 300 Mbit/s near and 50 far with no loss, poor is 20 and 10 Mbit/s with 1% and 2% of packets lost; far is 300 ms away.
+Rust, Goose and C are equally fast.
 
-| | mini-sync | Syncthing | Mutagen |
-|---|---|---|---|
-| Edit of one file | 0.18 | 2.7 | 1.8 |
-| Edit while 8 MB is in flight | 0.80 | 46 | 65 |
-| 500 files, 4 MB | 4.4 | 35 | 54 |
+Changes inside `.git` wait for a second of silence on purpose, so that a ref does not arrive before its objects. The commit
+above is to a repo not touched lately, right after another one Mutagen takes 0.08 s.
 
-The rest, with ranges and conditions, is in [BENCHMARKS.md](BENCHMARKS.md).
+Confidence intervals, conditions and measurements on real Wi-Fi are in [BENCHMARKS.md](BENCHMARKS.md).
