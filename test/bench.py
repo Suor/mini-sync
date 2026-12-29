@@ -136,7 +136,6 @@ def make(kind, tmp):
     if kind != "syncthing":
         p = Pair(tmp, (kind, kind))
         for n in (p.a, p.b):
-            (n.dir / ".stignore").write_text("")
             type(n).rescan, type(n).has = rescan, has
         return p.a, p.b
     a, b = Syncthing(tmp / "a", 28384, 28400), Syncthing(tmp / "b", 28385, 28401)

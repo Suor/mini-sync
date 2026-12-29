@@ -29,25 +29,53 @@ def die_with_parent():
     ctypes.CDLL(None).prctl(1, signal.SIGKILL)
 
 
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 class Node:
-    def __init__(self, bin, home, name, peer, link, folders=("work",)):
-        self.bin, self.home, self.name = bin, home, name
-        self.conf = home / "conf"
+    """У Rust настройка в одном файле, у Goose и C — прежняя, с правилами в самой папке."""
+
+    def __init__(self, kind, home, name, port, peer, peer_port, listens=True):
+        self.kind, self.home, self.name = kind, home, name
         self.log = home / "log"
-        self.versions = home / "versions"
         self.proc = None
-        home.mkdir()
-        (home / "folders").write_text("".join(f"{f}  {f}\n" for f in folders))
-        self.conf.write_text(f"name {name}\npeer {peer}\n{link}\nfolders folders\nstate state\nversions versions\n")
-        for f in folders:
-            (home / f / ".stfolder").mkdir(parents=True)
-            (home / f / ".stignore").write_text("// нет правил\n")
-        self.dir = home / folders[0]
+        self.dir = home / "work"
+        self.dir.mkdir(parents=True)
+        self.hosts = f"[hosts]\n{name} = 127.0.0.1:{port}\n{peer} = 127.0.0.1:{peer_port}\n"
+        if kind == "rust":
+            self.own = []
+            self.conf = home / ".config/mini-sync/config"
+            self.state = home / ".local/state/mini-sync"
+            self.versions = home / ".local/share/mini-sync/versions"
+            self.cmd = [BIN[kind], "-n", name]
+            self.conf.parent.mkdir(parents=True)
+        else:
+            self.own = [".stfolder", ".stignore"]
+            self.conf, self.state, self.versions = home / "conf", home / "state", home / "versions"
+            self.cmd = [BIN[kind], "-c", self.conf]
+            link = f"listen 127.0.0.1:{port}\nfrom 127.0.0.1" if listens else f"connect 127.0.0.1:{peer_port}"
+            (home / "folders").write_text("work  work\n")
+            self.conf.write_text(f"name {name}\npeer {peer}\n{link}\nfolders folders\nstate state\nversions versions\n")
+            (self.dir / ".stfolder").mkdir()
+        self.rules([], "")
+
+    def rules(self, own, stignore):
+        """Одни и те же правила: список для Rust и `.stignore` для остальных."""
+        if self.kind == "rust":
+            self.configure({"~/work": own})
+        else:
+            (self.dir / ".stignore").write_text(stignore)
+
+    def configure(self, folders):
+        lines = [line for path, rules in folders.items() for line in (f"[{path}]", *rules)]
+        self.conf.write_text(self.hosts + "\n".join(lines) + "\n")
 
     def start(self):
         env = {**os.environ, "HOME": str(self.home)}
-        self.proc = subprocess.Popen([self.bin, "-c", self.conf, "run"], env=env, stderr=open(self.log, "a"),
-                                     preexec_fn=die_with_parent)
+        self.proc = subprocess.Popen([*self.cmd, "run"], env=env, stderr=open(self.log, "a"), preexec_fn=die_with_parent)
         until(lambda: self.ctl("status"), "запуск")
         return self
 
@@ -59,7 +87,7 @@ class Node:
     def ctl(self, *args):
         assert self.proc.poll() is None, self.log.read_text()
         env = {**os.environ, "HOME": str(self.home)}
-        r = subprocess.run([self.bin, "-c", self.conf, *args], env=env, capture_output=True, text=True)
+        r = subprocess.run([*self.cmd, *args], env=env, capture_output=True, text=True)
         return r.stdout
 
     def settled(self):
@@ -82,7 +110,7 @@ class Node:
             for n in dirs + files:
                 p = Path(base, n)
                 rel = str(p.relative_to(dir))
-                if n in (".stignore", ".stfolder"):
+                if n in self.own:
                     continue
                 st = p.lstat()
                 if stat.S_ISLNK(st.st_mode):
@@ -98,12 +126,10 @@ class Node:
 
 
 class Pair:
-    def __init__(self, tmp, kinds, **kw):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        self.a = Node(BIN[kinds[0]], tmp / "a", "aaa", "bbb", f"listen 127.0.0.1:{port}\nfrom 127.0.0.1", **kw)
-        self.b = Node(BIN[kinds[1]], tmp / "b", "bbb", "aaa", f"connect 127.0.0.1:{port}", **kw)
+    def __init__(self, tmp, kinds):
+        a, b = free_port(), free_port()
+        self.a = Node(kinds[0], tmp / "a", "aaa", a, "bbb", b)
+        self.b = Node(kinds[1], tmp / "b", "bbb", b, "aaa", a, listens=False)
 
     def start(self):
         self.a.start()

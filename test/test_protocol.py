@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from conftest import BIN, Node, until
+from conftest import BIN, Node, free_port, until
 
 HELLO, ENTRIES, SYNCED, REQUEST, DATA, END, CONTENT = range(1, 8)
 SEC = 1_000_000_000
@@ -73,10 +73,8 @@ class Peer:
 
 @pytest.fixture(params=["rust", "goose", "c"])
 def node(tmp_path, request):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    n = Node(BIN[request.param], tmp_path / "a", "aaa", "bbb", f"listen 127.0.0.1:{port}\nfrom 127.0.0.1")
+    port = free_port()
+    n = Node(request.param, tmp_path / "a", "aaa", port, "bbb", free_port())
     n.port = port
     yield n
     if n.proc:
@@ -114,16 +112,17 @@ def test_paths_do_not_escape(node):
     os.symlink(out, node.dir / "link")
     node.start()
     p = Peer(node.port)
-    for path in (b"../evil", b"/evil", b"a/../../evil", b"link/evil", b".stignore", b"a//b", b""):
+    for path in (b"../evil", b"/evil", b"a/../../evil", b"link/evil", b"a//b", b"", *(n.encode() for n in node.own)):
         p.file(path, 0, 5 * SEC + 1, 9)
     p.file(b"good", 0, 5 * SEC + 1, 9)
     end = time.monotonic() + 10
     while not (node.dir / "good").exists() and time.monotonic() < end:
         p.end(p.token())
     until(lambda: node.ctl("status"))
-    assert sorted(x.name for x in node.home.iterdir()) == ["conf", "folders", "log", "out", "state", "versions", "work"]
+    ours = [".config", ".local"] if node.kind == "rust" else ["conf", "folders", "state", "versions"]
+    assert sorted(x.name for x in node.home.iterdir()) == sorted([*ours, "log", "out", "work"])
     assert list(out.iterdir()) == []
-    assert sorted(x.name for x in node.dir.iterdir()) == [".stfolder", ".stignore", "good", "link"]
+    assert sorted(x.name for x in node.dir.iterdir()) == [*node.own, "good", "link"]
 
 
 def test_garbage_closes_only_the_connection(node):
@@ -164,7 +163,7 @@ def test_interrupted_file_is_continued(node):
     p.end(t)
     until(lambda: (node.dir / "f").exists())
     assert (node.dir / "f").read_bytes() == body
-    assert sorted(x.name for x in node.dir.iterdir()) == [".stfolder", ".stignore", "f"]
+    assert sorted(x.name for x in node.dir.iterdir()) == [*node.own, "f"]
 
 
 def test_received_is_placed_on_disconnect(node):
@@ -177,7 +176,7 @@ def test_received_is_placed_on_disconnect(node):
     p.end(a)
     p.sock.close()
     until(lambda: "peer=offline" in node.ctl("status"))
-    assert sorted(x.name for x in node.dir.iterdir()) == [".stfolder", ".stignore", "a"]
+    assert sorted(x.name for x in node.dir.iterdir()) == [*node.own, "a"]
 
 
 def test_content_without_request(node):
@@ -203,7 +202,7 @@ def test_content_without_request(node):
     assert (node.dir / "r/.git/ref").read_bytes() == b"new"
     assert (node.dir / "touched").stat().st_mtime_ns == 4_000_000_000 * SEC + 1
     assert node.archived() == []
-    assert sorted(x.name for x in node.dir.iterdir()) == [".stfolder", ".stignore", "r", "touched"]
+    assert sorted(x.name for x in node.dir.iterdir()) == [*node.own, "r", "touched"]
 
     (node.dir / "mine").write_bytes(b"here")
     while (got := p.next(CONTENT)[1])[10:16] != text(b"mine"):

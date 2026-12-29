@@ -1,7 +1,7 @@
 //! Один поток: события ФС, сканирование, обмен с пиром.
-use crate::Config;
+use crate::config::{self, Config};
 use crate::index::*;
-use crate::rules::Rules;
+use crate::rules::{Gate, Rules};
 use crate::sys::{self, DIR, FILE, Fd, LINK, Meta, OTHER, SWAPPED, c, is};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -110,6 +111,7 @@ struct Serve {
 struct Peer {
     sock: TcpStream,
     connected: bool,
+    incoming: bool,
     hello: bool,
     inb: Vec<u8>,
     out: Vec<u8>,
@@ -132,6 +134,7 @@ impl Peer {
         Peer {
             sock,
             connected,
+            incoming: connected,
             hello: false,
             inb: vec![],
             out: vec![],
@@ -171,6 +174,11 @@ pub struct Daemon {
     /// Записи, изменённые после первого прохода; шлются по порядку.
     changed: VecDeque<u32>,
     sent_seq: u64,
+
+    /// Следит за файлом настройки; отдельно, потому что его каталог может быть и синхронизируемым.
+    cfg_ino: Fd,
+    cfg_due: Option<Instant>,
+    cfg_err: Option<String>,
 
     ino: Fd,
     wds: Vec<u32>,
@@ -223,13 +231,8 @@ fn is_temp(name: &[u8]) -> bool {
     name.starts_with(b".mini-sync.") || name.ends_with(b".tmp") && (name.starts_with(b".syncthing.") || name.starts_with(b"~syncthing~"))
 }
 
-fn is_internal(name: &[u8]) -> bool {
-    name == b".stignore" || name == b".stfolder" || name == b".stversions"
-}
-
 fn fits(path: &[u8]) -> bool {
     path.len() < 4096
-        && !is_internal(path)
         && path.split(|&b| b == b'/').all(|n| !n.is_empty() && n.len() < 256 && n != b"." && n != b".." && !is_temp(n) && !n.contains(&0))
 }
 
@@ -255,16 +258,20 @@ fn retry(why: &str) -> Error {
 }
 
 impl Daemon {
-    pub fn new(cfg: Config) -> Result<Daemon> {
+    pub fn new(mut cfg: Config) -> Result<Daemon> {
         let mut ix = Index::default();
-        let names: Vec<String> = cfg.folders.iter().map(|f| f.0.clone()).collect();
+        let names: Vec<String> = cfg.folders.iter().map(|f| f.name.clone()).collect();
         for _ in &names {
             ix.add_root();
         }
-        let journal = Journal::open(cfg.state.join("journal"), &names, &mut ix)?;
-        let ino = Fd(sys::check(unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) })?);
-        let folders = cfg.folders.iter();
-        let folders = folders.map(|(name, root)| Folder { name: name.clone(), root: root.clone(), rules: Rules::default(), err: None });
+        let journal = Journal::open(config::state().join("journal"), &names, &mut ix)?;
+        let inotify = || Ok::<_, Error>(Fd(sys::check(unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) })?));
+        let (ino, cfg_ino) = (inotify()?, inotify()?);
+        let file = cfg.file.canonicalize().unwrap_or_else(|_| cfg.file.clone());
+        let dir = c(file.parent().unwrap().as_os_str().as_bytes());
+        unsafe { libc::inotify_add_watch(cfg_ino.0, dir.as_ptr(), libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO) };
+        let folders = std::mem::take(&mut cfg.folders).into_iter();
+        let folders = folders.map(|f| Folder { name: f.name, root: f.root, rules: f.rules, err: None });
         Ok(Daemon {
             me: (cfg.name > cfg.peer) as usize,
             folders: folders.collect(),
@@ -274,6 +281,9 @@ impl Daemon {
             names,
             changed: VecDeque::new(),
             sent_seq: 0,
+            cfg_ino,
+            cfg_due: Some(Instant::now()),
+            cfg_err: None,
             ino,
             wds: vec![],
             watch_err: None,
@@ -376,17 +386,15 @@ impl Daemon {
         }
     }
 
-    fn hide(&mut self, id: u32, deep: bool) {
+    fn hide(&mut self, id: u32) {
         let e = &mut self.ix.e[id as usize];
         if e.state == LIVE {
             e.state = HIDDEN;
             self.journal.entry(&self.ix, id);
         }
-        if deep {
-            self.unwatch(id);
-            for c in self.ix.children(id) {
-                self.hide(c, true);
-            }
+        self.unwatch(id);
+        for c in self.ix.children(id) {
+            self.hide(c);
         }
     }
 
@@ -432,10 +440,10 @@ impl Daemon {
     }
 
     /// Сверяет один каталог; вниз идёт при `full` и туда, где ещё нет наблюдения.
-    fn scan_dir(&mut self, f: usize, id: u32, dir: &Fd, path: &mut Vec<u8>, first: usize, full: bool) -> Result<()> {
+    fn scan_dir(&mut self, f: usize, id: u32, dir: &Fd, path: &mut Vec<u8>, gate: Gate, full: bool) -> Result<()> {
         // Наблюдение раньше чтения, иначе созданное между ними потеряется.
         self.watch(id, dir.0);
-        let mut subs: Vec<(u32, usize)> = vec![];
+        let mut subs: Vec<(u32, Gate)> = vec![];
         let mut empty = true;
         let base = path.len();
         let mut dents = std::mem::take(&mut self.dents);
@@ -465,29 +473,15 @@ impl Daemon {
                     }
                     continue;
                 }
-                if base == 0 && is_internal(name) {
-                    continue;
-                }
                 path.truncate(base);
                 if base > 0 {
                     path.push(b'/');
                 }
                 path.extend(name);
-                let rules = &self.folders[f].rules;
-                let k = rules.first(path, first);
-                if rules.ignored(k) {
-                    let enter = is_dir && rules.can_reenter(path, k);
+                let gate = self.folders[f].rules.step(gate, path, is_dir);
+                if gate == Gate::Shut {
                     if let Some(c) = self.ix.find(id, name) {
-                        self.hide(c, !enter);
-                    }
-                    if enter {
-                        let c = self.ix.intern(id, name);
-                        let e = &mut self.ix.e[c as usize];
-                        (e.kind, e.seen) = (DIR, true);
-                        if e.state == ABSENT {
-                            e.state = HIDDEN;
-                        }
-                        subs.push((c, k));
+                        self.hide(c);
                     }
                     continue;
                 }
@@ -499,7 +493,7 @@ impl Daemon {
                 self.ix.e[c as usize].seen = true;
                 self.observe(c, m, dir.0, cname);
                 if m.kind == DIR {
-                    subs.push((c, k));
+                    subs.push((c, gate));
                 }
             }
         }
@@ -509,7 +503,7 @@ impl Daemon {
                 self.bury(c);
             }
         }
-        for (c, k) in subs {
+        for (c, gate) in subs {
             if !full && self.ix.e[c as usize].wd >= 0 {
                 continue;
             }
@@ -520,7 +514,7 @@ impl Daemon {
                 path.push(b'/');
             }
             path.extend(name.to_bytes());
-            if let Err(e) = self.scan_dir(f, c, &sub, path, k, full) {
+            if let Err(e) = self.scan_dir(f, c, &sub, path, gate, full) {
                 self.folders[f].err = Some(format!("{}: {e}", String::from_utf8_lossy(path)));
             }
         }
@@ -558,41 +552,46 @@ impl Daemon {
         Ok(fd)
     }
 
-    /// Без маркера пустой корень выглядел бы как удаление всего.
+    /// Пустой или пропавший корень, в котором были файлы, скорее не подключён, чем очищен.
     fn alive(&mut self, f: usize) -> bool {
-        let root = &self.folders[f].root;
+        let root = self.folders[f].root.clone();
+        let known = |ix: &Index| ix.e.iter().enumerate().skip(self.names.len()).any(|(id, e)| e.state == LIVE && ix.root(id as u32) == f as u32);
         let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
-        let err = if !root.join(".stfolder").exists() && !root.join(".git").exists() {
-            "нет маркера .stfolder или .git"
-        } else if dev(root) != dev(&self.cfg.versions) {
+        let err = match std::fs::read_dir(&root).map(|mut d| d.next().is_none()) {
+            Ok(true) if known(&self.ix) => "папка опустела: удаление всего пиру не отправлено".into(),
+            Err(e) if e.kind() == ErrorKind::NotFound && known(&self.ix) => "папка пропала".into(),
+            Err(e) if e.kind() == ErrorKind::NotFound => match std::fs::create_dir_all(&root) {
+                Ok(()) => return self.alive(f),
+                Err(e) => e.to_string(),
+            },
+            Err(e) => e.to_string(),
             // Переименование в архив, syncfs пачки и порядок записи журнала верны в пределах одной ФС.
-            "не на той ФС, где versions"
-        } else {
-            return true;
+            Ok(_) if dev(&root) != dev(&config::versions()) => "не на той ФС, где старые версии".into(),
+            Ok(_) => return true,
         };
-        self.folders[f].err = Some(err.into());
+        self.folders[f].err = Some(err);
         false
     }
 
-    /// Перечитывает правила; `true`, если они поменялись хоть где-то.
-    fn load_rules(&mut self) -> bool {
-        let mut sum = 0;
-        for f in &mut self.folders {
-            match Rules::load(&f.root) {
-                Ok(r) => {
-                    if f.err.is_some() || r.text != f.rules.text {
-                        self.rescan = true;
-                    }
-                    (f.rules, f.err) = (r, None);
-                    sum = xxh64(&f.rules.text, xxh64(f.name.as_bytes(), sum));
-                }
-                // Без правил уехало бы и то, что они закрывают.
-                Err(e) => f.err = Some(e.to_string()),
+    /// Начинает заново с новой настройкой; негодная не меняет ничего.
+    fn reload(&mut self) {
+        self.cfg_due = None;
+        let err = match config::draft(&self.cfg.file, &self.cfg.name) {
+            Ok(new) if new.hash == self.cfg.hash => None,
+            Ok(_) => {
+                self.disconnect("новая настройка", true);
+                self.save();
+                let mut args = std::env::args_os();
+                let e = std::process::Command::new(args.next().unwrap()).args(args).exec();
+                eprintln!("перезапуск: {e}");
+                std::process::exit(1);
             }
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(e) = err.as_ref().filter(|_| err != self.cfg_err) {
+            eprintln!("действует прежняя настройка: {e}");
         }
-        let new = self.journal.rules != sum;
-        self.journal.set_rules(sum);
-        new
+        self.cfg_err = err;
     }
 
     fn scan_all(&mut self) {
@@ -600,8 +599,7 @@ impl Daemon {
             if self.folders[f].err.is_some() || !self.alive(f) {
                 continue;
             }
-            let none = self.folders[f].rules.none();
-            let r = self.open(f as u32).and_then(|d| self.scan_dir(f, f as u32, &d, &mut vec![], none, true));
+            let r = self.open(f as u32).and_then(|d| self.scan_dir(f, f as u32, &d, &mut vec![], Gate::Open, true));
             if let Err(e) = r {
                 self.folders[f].err = Some(e.to_string());
             }
@@ -709,12 +707,10 @@ impl Daemon {
             path.push(b'/');
         }
         path.extend(name);
-        let rules = &self.folders[self.ix.root(id) as usize].rules;
-        let k = rules.first_deep(&path);
-        if !rules.ignored(k) || is_dir && rules.can_reenter(&path, k) {
+        if self.folders[self.ix.root(id) as usize].rules.gate(&path, is_dir) != Gate::Shut {
             self.mark(id);
             // Новое имя ждёт удаления старого: вместе с ним получатель возьмёт содержимое у себя.
-            if closed && !(self.ix.e[id as usize].parent == id && is_internal(name)) {
+            if closed {
                 let c = self.ix.intern(id, name);
                 self.hurry(c);
             }
@@ -748,9 +744,8 @@ impl Daemon {
             let e = self.ix.e[id as usize];
             if e.kind == DIR {
                 let mut path = self.ix.path(id);
-                let rules = &self.folders[f].rules;
-                let first = if path.is_empty() { rules.none() } else { rules.first_deep(&path) };
-                let r = self.open(id).and_then(|d| self.scan_dir(f, id, &d, &mut path, first, false));
+                let gate = self.folders[f].rules.gate(&path, true);
+                let r = self.open(id).and_then(|d| self.scan_dir(f, id, &d, &mut path, gate, false));
                 if r.is_err() && e.parent != id && e.state == LIVE {
                     self.mark(e.parent);
                 }
@@ -821,7 +816,7 @@ impl Daemon {
     fn receive(&mut self, rec: Record) {
         let Some(root) = self.peer.as_ref().unwrap().map.get(rec.folder as usize).copied().flatten() else { return };
         let rules = &self.folders[root as usize].rules;
-        if !fits(&rec.path) || rules.ignored(rules.first_deep(&rec.path)) {
+        if !fits(&rec.path) || rules.gate(&rec.path, rec.kind == DIR) == Gate::Shut {
             return;
         }
         let dead = rec.state == DEAD;
@@ -1039,7 +1034,7 @@ impl Daemon {
 
     fn archive(&self, id: u32, dir: &Fd, tmp: &CStr, now: &str) -> Result<()> {
         let rel = tagged(&self.ix.path(id), &format!("~{now}"));
-        let to = self.cfg.versions.join(&self.folders[self.ix.root(id) as usize].name).join(std::ffi::OsStr::from_bytes(&rel));
+        let to = config::versions().join(self.folders[self.ix.root(id) as usize].name.trim_start_matches('/')).join(std::ffi::OsStr::from_bytes(&rel));
         std::fs::create_dir_all(to.parent().unwrap())?;
         sys::rename(dir.0, tmp, libc::AT_FDCWD, &c(to.as_os_str().as_bytes()), 0)
     }
@@ -1402,8 +1397,13 @@ impl Daemon {
         self.save();
     }
 
+    /// Чей вызов остаётся, когда позвонили оба.
+    fn leads(&self) -> bool {
+        self.cfg.name > self.cfg.peer
+    }
+
     fn dial(&mut self) {
-        let Some(addr) = self.cfg.connect else { return };
+        let addr = self.cfg.peer_addr;
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
         let sa = libc::sockaddr_in {
             sin_family: libc::AF_INET as u16,
@@ -1421,7 +1421,11 @@ impl Daemon {
 
     fn accept(&mut self, l: &TcpListener) {
         while let Ok((sock, from)) = l.accept() {
-            if Some(from.ip()) != self.cfg.from.map(Into::into) || sock.set_nonblocking(true).is_err() {
+            if from.ip() != *self.cfg.peer_addr.ip() || sock.set_nonblocking(true).is_err() {
+                continue;
+            }
+            // Встречные вызовы: обе стороны должны оставить один и тот же.
+            if self.leads() && self.peer.as_ref().is_some_and(|p| p.connected && !p.hello && !p.incoming) {
                 continue;
             }
             // Старое соединение могло остаться от уснувшего ноутбука.
@@ -1728,6 +1732,9 @@ impl Daemon {
         };
         let watches = self.wds.iter().filter(|&&w| w != NIL).count();
         let _ = writeln!(out, "peer={peer} watches={watches} pending={}", self.dirty.len());
+        if let Some(e) = &self.cfg_err {
+            let _ = writeln!(out, "    действует прежняя настройка: {e}");
+        }
         if let Some(e) = &self.watch_err {
             let _ = writeln!(out, "    inotify: {e}");
         }
@@ -1751,7 +1758,7 @@ impl Daemon {
         }
         for (f, (files, need, conflicts, errors)) in self.folders.iter().zip(rows) {
             let state = if f.err.is_some() { "stopped" } else { "ok" };
-            let _ = write!(out, "{:18} {state:10} files={files:<7} need={need:<5} errors={}", f.name, errors.len());
+            let _ = write!(out, "{:32} {state:10} files={files:<7} need={need:<5} errors={}", config::show(&f.name), errors.len());
             if !conflicts.is_empty() {
                 let _ = write!(out, "  conflicts={} ⚠ РАЗОБРАТЬ", conflicts.len());
             }
@@ -1770,21 +1777,25 @@ impl Daemon {
 
     pub fn run(mut self, control: UnixListener) -> Result<()> {
         control.set_nonblocking(true)?;
-        let listen = self.cfg.listen.map(TcpListener::bind).transpose()?;
-        if let Some(l) = &listen {
-            l.set_nonblocking(true)?;
-        }
-        self.load_rules();
+        let mut listen: Option<TcpListener> = None;
+        let rules = self.folders.iter().fold(0, |sum, f| xxh64(&f.rules.sum().to_le_bytes(), xxh64(f.name.as_bytes(), sum)));
+        self.journal.set_rules(rules);
         self.scan_all();
         let now = Instant::now();
         let (mut tick, mut rescan, mut cleanup, mut dial, mut events) = (now + TICK, now + RESCAN, now, now, now);
+        let mut bind = now;
         let mut pace = EVENTS_FIRST;
         loop {
             let now = Instant::now();
+            // Адрес может появиться позже программы: сеть при включении поднимается не сразу.
+            if listen.is_none() && now >= bind {
+                bind = now + RECONNECT;
+                listen = TcpListener::bind(self.cfg.addr).ok().filter(|l| l.set_nonblocking(true).is_ok());
+            }
             if now >= tick {
                 tick = now + TICK;
-                if self.load_rules() {
-                    self.disconnect("новые правила", false);
+                for f in &mut self.folders {
+                    self.rescan |= f.err.take().is_some();
                 }
                 self.retry_failed();
             }
@@ -1794,7 +1805,10 @@ impl Daemon {
             }
             if now >= cleanup {
                 cleanup = now + CLEANUP;
-                clean_versions(&self.cfg.versions);
+                clean_versions(&config::versions());
+            }
+            if self.cfg_due.is_some_and(|t| now >= t) {
+                self.reload();
             }
             if !self.quick.is_empty() {
                 self.flush_quick();
@@ -1803,7 +1817,7 @@ impl Daemon {
             if flush.is_some_and(|t| now >= t) {
                 self.flush_dirty();
             }
-            if self.peer.is_none() && self.cfg.connect.is_some() && now >= dial {
+            if self.peer.is_none() && now >= dial {
                 dial = now + RECONNECT;
                 self.dial();
             }
@@ -1821,9 +1835,13 @@ impl Daemon {
             if self.first_event.is_some() {
                 due = due.min((self.last_event + SETTLE).min(self.first_event.unwrap() + SETTLE_MAX));
             }
-            if self.peer.is_none() && self.cfg.connect.is_some() {
+            if listen.is_none() {
+                due = due.min(bind);
+            }
+            if self.peer.is_none() {
                 due = due.min(dial);
             }
+            due = due.min(self.cfg_due.unwrap_or(due));
             let calm = now >= events;
             if !calm {
                 due = due.min(events);
@@ -1844,16 +1862,22 @@ impl Daemon {
                 pfd(control.as_raw_fd(), true, libc::POLLIN),
                 pfd(listen.as_ref().map_or(-1, |l| l.as_raw_fd()), true, libc::POLLIN),
                 pfd(sock, true, want),
+                pfd(self.cfg_ino.0, true, libc::POLLIN),
             ];
             let wait = due.saturating_duration_since(Instant::now());
             let ms = wait.as_millis() as i32 + (wait.subsec_nanos() % 1_000_000 > 0) as i32;
-            unsafe { libc::poll(fds.as_mut_ptr(), 4, ms) };
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as u64, ms) };
 
             if fds[0].revents != 0 {
                 self.read_events();
                 let now = Instant::now();
                 pace = if now > events + EVENTS_EVERY { EVENTS_FIRST } else { (pace * 2).min(EVENTS_EVERY) };
                 events = now + pace;
+            }
+            if fds[4].revents != 0 {
+                let mut buf = [0u8; 4096];
+                while unsafe { libc::read(self.cfg_ino.0, buf.as_mut_ptr() as *mut _, buf.len()) } > 0 {}
+                self.cfg_due = Some(Instant::now() + SETTLE);
             }
             if fds[1].revents != 0 && let Ok((s, _)) = control.accept() {
                 let _ = self.control(s);
@@ -1872,9 +1896,10 @@ impl Daemon {
                     }
                 };
                 if let Err(e) = r {
-                    let worked = self.peer.as_ref().is_some_and(|p| p.hello);
+                    let worked = self.peer.as_ref().is_some_and(|p| p.hello || p.incoming);
                     self.disconnect(&e.to_string(), true);
-                    dial = Instant::now() + if worked { Duration::from_secs(1) } else { RECONNECT };
+                    // Разные сроки, чтобы встречные вызовы не сталкивались раз за разом.
+                    dial = Instant::now() + if worked { Duration::from_secs(if self.leads() { 1 } else { 2 }) } else { RECONNECT };
                 }
             }
             if fds[2].revents != 0 {

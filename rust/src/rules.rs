@@ -1,7 +1,7 @@
-//! Правила `.stignore`: решает первое совпавшее, правило каталога покрывает и содержимое.
-use std::io::{Error, Result};
-use std::path::Path;
+//! Правила папки: сначала открыто всё, строка с `!` закрывает, без него открывает, решает последнее совпавшее.
+use xxhash_rust::xxh64::xxh64;
 
+#[derive(Clone)]
 enum Where {
     /// Без `/`: сравнивается с именем на любом уровне.
     Name,
@@ -9,21 +9,61 @@ enum Where {
     Depth(usize),
     /// `/a/**/b`: весь путь.
     Path,
-    /// `a/b`: весь путь или его хвост.
-    Tail,
 }
 
-struct Pat {
-    neg: bool,
-    text: Vec<u8>,
+#[derive(Clone)]
+pub struct Pat {
+    pub open: bool,
+    dir: bool,
+    pub text: Vec<u8>,
     at: Where,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq)]
+pub enum Gate {
+    Open,
+    /// Каталог закрыт, но в глубину ведёт правило не раньше этого по счёту.
+    Road(usize),
+    Shut,
+}
+
+#[derive(Clone, Default)]
 pub struct Rules {
-    pats: Vec<Pat>,
-    /// Исходный текст вместе со включёнными файлами.
-    pub text: Vec<u8>,
+    pub pats: Vec<Pat>,
+    /// Пути, закрытые безусловно: другие папки и своё состояние.
+    pub apart: Vec<Vec<u8>>,
+}
+
+impl Pat {
+    pub fn parse(line: &str) -> Result<Pat, String> {
+        let (open, p) = line.strip_prefix('!').map_or((true, line), |p| (false, p));
+        let (dir, p) = p.strip_suffix('/').map_or((false, p), |p| (true, p));
+        let (rooted, p) = p.strip_prefix('/').map_or((p.contains('/'), p), |p| (true, p));
+        // В git скобки буквальны, в Mutagen — перечисление: молча выбрать одно значило бы не закрыть нужное.
+        let odd = |part: &str| part.is_empty() || part == "." || part == ".." || part.contains("**") && part != "**";
+        if p.contains('{') || p.split('/').any(odd) {
+            return Err(format!("правило не поддерживается: {line}"));
+        }
+        let at = match (rooted, p.contains("**")) {
+            (false, _) => Where::Name,
+            (true, true) => Where::Path,
+            (true, false) => Where::Depth(depth(p.as_bytes())),
+        };
+        Ok(Pat { open, dir, text: p.into(), at })
+    }
+
+    /// Может ли совпасть что-то внутри каталога `path`.
+    fn leads(&self, path: &[u8]) -> bool {
+        let mut parts = self.text.split(|&b| b == b'/');
+        for name in path.split(|&b| b == b'/') {
+            match parts.next() {
+                Some(b"**") => return true,
+                Some(p) if glob(p, name) => {}
+                _ => return false,
+            }
+        }
+        parts.next().is_some()
+    }
 }
 
 fn class(p: &[u8], ch: u8) -> Option<(bool, usize)> {
@@ -44,7 +84,7 @@ fn class(p: &[u8], ch: u8) -> Option<(bool, usize)> {
     Some((hit != neg && ch != b'/', end + 1))
 }
 
-/// `*` и `?` не переходят через `/`, `**` переходит.
+/// `*` и `?` не переходят через `/`, `**` переходит, а `**/` может не совпасть ни с чем.
 fn glob(mut p: &[u8], mut s: &[u8]) -> bool {
     loop {
         let Some(&ch) = p.first() else { return s.is_empty() };
@@ -54,6 +94,9 @@ fn glob(mut p: &[u8], mut s: &[u8]) -> bool {
                 let rest = &p[if deep { 2 } else { 1 }..];
                 if rest.is_empty() {
                     return deep || !s.contains(&b'/');
+                }
+                if deep && rest[0] == b'/' && glob(&rest[1..], s) {
+                    return true;
                 }
                 for i in 0..=s.len() {
                     if glob(rest, &s[i..]) {
@@ -96,84 +139,45 @@ fn depth(path: &[u8]) -> usize {
 }
 
 impl Rules {
-    pub fn load(root: &Path) -> Result<Rules> {
-        let mut r = Rules::default();
-        r.include(root, ".stignore")?;
-        Ok(r)
+    pub fn sum(&self) -> u64 {
+        let pats = self.pats.iter().map(|p| [&[p.open as u8, p.dir as u8, matches!(p.at, Where::Name) as u8], &p.text[..]].concat());
+        pats.chain(self.apart.iter().cloned()).fold(0, |sum, p| xxh64(&p, sum))
     }
 
-    fn include(&mut self, root: &Path, name: &str) -> Result<()> {
-        let text = std::fs::read(root.join(name)).map_err(|e| Error::new(e.kind(), format!("{name}: {e}")))?;
-        self.text.extend(&text);
-        for line in text.split(|&b| b == b'\n').map(|l| l.trim_ascii()) {
-            if line.is_empty() || line.starts_with(b"//") {
-                continue;
-            }
-            if let Some(file) = line.strip_prefix(b"#include ") {
-                self.include(root, &String::from_utf8_lossy(file.trim_ascii()))?;
-                continue;
-            }
-            let (neg, p) = line.strip_prefix(b"!").map_or((false, line), |p| (true, p));
-            if p.is_empty() || p[0] == b'#' || p.starts_with(b"(?") || p.contains(&b'{') || p.ends_with(b"/") {
-                let shown = String::from_utf8_lossy(line);
-                return Err(Error::other(format!("{name}: правило не поддерживается: {shown}")));
-            }
-            let deep = p.windows(2).any(|w| w == b"**");
-            let (text, at) = match p.strip_prefix(b"/") {
-                Some(p) if deep => (p, Where::Path),
-                Some(p) => (p, Where::Depth(depth(p))),
-                None if deep || p.contains(&b'/') => (p, Where::Tail),
-                None => (p, Where::Name),
-            };
-            self.pats.push(Pat { neg, text: text.to_vec(), at });
+    /// Что с `path`, если с каталогом над ним — `up`.
+    pub fn step(&self, up: Gate, path: &[u8], dir: bool) -> Gate {
+        let from = match up {
+            Gate::Shut => return Gate::Shut,
+            Gate::Road(n) => n,
+            Gate::Open => 0,
+        };
+        if self.apart.iter().any(|p| p == path) {
+            return Gate::Shut;
         }
-        Ok(())
-    }
-
-    /// Номер первого правила для `path`; `above` — ответ для его каталога, у корня `none()`.
-    pub fn first(&self, path: &[u8], above: usize) -> usize {
         let name = path.rsplit(|&b| b == b'/').next().unwrap();
         let level = depth(path);
-        let hit = |p: &Pat| match p.at {
-            Where::Name => glob(&p.text, name),
-            Where::Depth(d) => d == level && glob(&p.text, path),
-            Where::Path => glob(&p.text, path),
-            Where::Tail => {
-                glob(&p.text, path) || (0..path.len()).any(|i| path[i] == b'/' && glob(&p.text, &path[i + 1..]))
-            }
+        let hit = |(_, p): &(usize, &Pat)| {
+            (dir || !p.dir)
+                && match p.at {
+                    // Имя не открывает ничего в закрытом каталоге: ради него пришлось бы обходить все.
+                    Where::Name => (up == Gate::Open || !p.open) && glob(&p.text, name),
+                    Where::Depth(d) => d == level && glob(&p.text, path),
+                    Where::Path => glob(&p.text, path),
+                }
         };
-        self.pats[..above].iter().position(hit).unwrap_or(above)
+        let from = match self.pats.iter().enumerate().skip(from).rev().find(hit) {
+            Some((_, p)) if p.open => return Gate::Open,
+            Some((i, _)) => i + 1,
+            None if up == Gate::Open => return Gate::Open,
+            None => from,
+        };
+        let road = |p: &Pat| p.open && !matches!(p.at, Where::Name) && p.leads(path);
+        if dir && self.pats[from..].iter().any(road) { Gate::Road(from) } else { Gate::Shut }
     }
 
-    pub fn none(&self) -> usize {
-        self.pats.len()
-    }
-
-    pub fn ignored(&self, first: usize) -> bool {
-        self.pats.get(first).is_some_and(|p| !p.neg)
-    }
-
-    /// `first` для пути целиком, от корня папки.
-    pub fn first_deep(&self, path: &[u8]) -> usize {
-        let mut best = self.none();
-        for i in 0..=path.len() {
-            if i > 0 && (i == path.len() || path[i] == b'/') {
-                best = self.first(&path[..i], best);
-            }
-        }
-        best
-    }
-
-    /// Может ли внутри игнорируемого каталога найтись то, что вернул `!`.
-    pub fn can_reenter(&self, path: &[u8], first: usize) -> bool {
-        let level = depth(path);
-        self.pats[..first].iter().filter(|p| p.neg).any(|p| match p.at {
-            Where::Depth(d) if d <= level => false,
-            Where::Depth(_) => {
-                let cut = p.text.iter().enumerate().filter(|&(_, &b)| b == b'/').nth(level - 1).unwrap().0;
-                glob(&p.text[..cut], path)
-            }
-            _ => true,
-        })
+    /// То же от корня папки.
+    pub fn gate(&self, path: &[u8], dir: bool) -> Gate {
+        let ends = (1..=path.len()).filter(|&i| i == path.len() || path[i] == b'/');
+        ends.fold(Gate::Open, |up, i| self.step(up, &path[..i], dir || i < path.len()))
     }
 }

@@ -3,6 +3,8 @@ import shutil
 import signal
 import subprocess
 
+import pytest
+
 from conftest import until
 
 SEC = 1_000_000_000
@@ -115,7 +117,7 @@ def test_unseen_local_edit_survives(pair):
     (b / "noise").write_bytes(b"")
     pair.sync(lambda: len(names(pair.a)) == 3)
     assert (a / "f").read_bytes() == b"theirs"
-    assert sorted(p.read_bytes() for p in a.iterdir() if p.is_file() and p.name != ".stignore") == [b"", b"mine", b"theirs"]
+    assert sorted(p.read_bytes() for p in a.iterdir() if p.is_file() and p.name not in pair.a.own) == [b"", b"mine", b"theirs"]
 
 
 def test_same_edit_is_not_conflict(pair):
@@ -133,12 +135,13 @@ def test_same_edit_is_not_conflict(pair):
 def test_edit_beats_delete(pair):
     a, b = pair.a.dir, pair.b.dir
     write(a / "d/f", b"base")
+    write(a / "keep", b"")
     pair.start()
     pair.stop()
     shutil.rmtree(a / "d")
     write(b / "d/f", b"edited")
     pair.start()
-    assert names(pair.a) == ["d", "d/f"]
+    assert names(pair.a) == ["d", "d/f", "keep"]
     assert (a / "d/f").read_bytes() == b"edited"
 
 
@@ -175,13 +178,15 @@ def test_delta(pair):
 def test_rules(pair):
     a, b = pair.a.dir, pair.b.dir
     for n in (pair.a, pair.b):
-        (n.dir / ".stignore").write_text("#include .shared\n/logs/**/*.log\n!/deep/keep/this\n/deep/keep/*\n/[!adls]*\n")
-        (n.dir / ".shared").write_text("// общее\n/.shared\ntmp\n*.pyc\n")
-    for p in ("a/tmp/x", "a/b.pyc", "a/ok", "logs/1.log", "logs/x/2.log", "deep/keep/this/f", "deep/keep/that", "zzz"):
+        n.rules(["!tmp", "!*.pyc", "!/[!adls]*", "!/deep/keep/*", "/deep/keep/this", "!/logs/**/*.log"],
+                "#include .shared\n/logs/**/*.log\n!/deep/keep/this\n/deep/keep/*\n/[!adls]*\n")
+        if n.own:
+            (n.dir / ".shared").write_text("// общее\n/.shared\ntmp\n*.pyc\n")
+    for p in ("a/tmp/x", "a/b.pyc", "a/ok", "logs/x/2.log", "deep/keep/this/f", "deep/keep/that", "zzz"):
         write(a / p, b"1")
     pair.a.start(), pair.b.start()
     until(lambda: all(n.settled() for n in (pair.a, pair.b) * 2))
-    want = ["a", "a/ok", "deep", "deep/keep", "deep/keep/this", "deep/keep/this/f", "logs", "logs/1.log", "logs/x"]
+    want = ["a", "a/ok", "deep", "deep/keep", "deep/keep/this", "deep/keep/this/f", "logs", "logs/x"]
     assert [n for n in names(pair.b) if n != ".shared"] == want
     assert sorted(l.rstrip("/") for l in pair.a.ctl("list", "work").splitlines()) == want
 
@@ -189,19 +194,20 @@ def test_rules(pair):
 def test_deleted_dir_with_ignored_leftovers(pair):
     a, b = pair.a.dir, pair.b.dir
     for n in (pair.a, pair.b):
-        (n.dir / ".stignore").write_text("*.pyc\n")
+        n.rules(["!*.pyc"], "*.pyc\n")
     write(a / "d/sub/f", b"1")
+    write(a / "keep", b"")
     pair.start()
     write(b / "d/sub/x.pyc", b"1")
     shutil.rmtree(a / "d")
     until(lambda: not (b / "d/sub/f").exists() and pair.b.settled())
     pair.b.ctl("rescan")
     until(lambda: pair.a.settled() and pair.b.settled())
-    assert names(pair.a) == []
-    assert names(pair.b) == ["d", "d/sub", "d/sub/x.pyc"]
+    assert names(pair.a) == ["keep"]
+    assert names(pair.b) == ["d", "d/sub", "d/sub/x.pyc", "keep"]
     write(b / "d/sub/g", b"2")
     until(lambda: (a / "d/sub/g").exists() and pair.a.settled())
-    assert names(pair.a) == ["d", "d/sub", "d/sub/g"]
+    assert names(pair.a) == ["d", "d/sub", "d/sub/g", "keep"]
 
 
 def test_file_and_dir_swap(pair):
@@ -217,7 +223,7 @@ def test_file_and_dir_swap(pair):
     assert names(pair.b) == ["x", "x/in", "y"]
 
 
-def test_no_marker_stops_folder(pair):
+def test_emptied_folder_stops(pair):
     a, b = pair.a.dir, pair.b.dir
     write(a / "f", b"1")
     pair.start()
@@ -229,6 +235,7 @@ def test_no_marker_stops_folder(pair):
     assert names(pair.b) == ["f"]
 
 
+@pytest.mark.parametrize("pair", [("goose", "goose"), ("c", "c")], indirect=True, ids="-".join)
 def test_no_rules_stops_folder(pair):
     write(pair.a.dir / "secret", b"1")
     os.remove(pair.a.dir / ".stignore")
@@ -293,7 +300,7 @@ def test_killed_mid_transfer(pair):
     until(lambda: any(b.glob("d*/f*")))
     pair.b.stop(signal.SIGKILL)
     write(b / "d0/mine", b"1")
-    with open(pair.b.home / "state/journal", "ab") as f:
+    with open(pair.b.state / "journal", "ab") as f:
         f.write(b"\x30\0\0\0torn")
     pair.b.start()
     pair.sync(lambda: len(names(pair.b)) == 308)
@@ -306,7 +313,7 @@ def test_lost_state(pair):
     write(a / "g", b"1")
     pair.start()
     pair.stop()
-    shutil.rmtree(pair.b.home / "state")
+    shutil.rmtree(pair.b.state)
     write(a / "x/f", b"22")
     pair.start()
     assert names(pair.a) == ["g", "x", "x/f", *[n for n in names(pair.a) if "conflict" in n]]
