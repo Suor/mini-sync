@@ -101,8 +101,9 @@ static bool add_host(Host **hosts, u32 *n, const char *line, size_t len, Buf *er
         print(err, "expected: name = address");
         return false;
     }
-    Host h = { .name = strndup(line, trim(&line, eq)) };
-    char *addr = strndup(val, trim(&val, line + len));
+    size_t rest = trim(&val, line + len), n_name = trim(&line, eq);
+    Host h = { .name = strndup(line, n_name) };
+    char *addr = strndup(val, rest);
     for (u32 i = 0; i < *n; i++) {
         if (strcmp((*hosts)[i].name, h.name)) continue;
         print(err, "duplicate host %s", h.name);
