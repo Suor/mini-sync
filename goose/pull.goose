@@ -110,7 +110,11 @@ fn receive(rec: Rec, root: u32) {
     let dead = rec.state == DEAD;
     let id = intern_path(root, rec.path);
     let e .= ents[id];
-    if dead && e.state == ABSENT { return; }
+    if dead && e.state == ABSENT {
+        // Удалён раньше, чем дошёл: ждать больше нечего.
+        if e.need > 0 { finish(e.need as i64 - 1); }
+        return;
+    }
     let what = plan(id, dead, rec.m, rec.ver, rec.target);
     if what == SKIP { return; }
     if what == ADOPT {

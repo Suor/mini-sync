@@ -97,13 +97,19 @@ static void gone_add(u32 id) {
     *s = id;
 }
 
+static void finish(Need *d);
+
 void receive(const Rec *rec, u32 root) {
     Rules r = folders[root].rules;
     if (!fits(rec->path, rec->path_len) || ignored(r, first_deep(r, rec->path, rec->path_len))) return;
     bool dead = rec->state == DEAD;
     u32 id = intern_path(root, rec->path, rec->path_len);
     Entry *e = &ents[id];
-    if (dead && e->state == ABSENT) return;
+    if (dead && e->state == ABSENT) {
+        // Удалён раньше, чем дошёл: ждать больше нечего.
+        if (e->need) finish(&needs[e->need - 1]);
+        return;
+    }
     int what = plan(id, dead, rec->m, rec->ver, rec->target, rec->target_len);
     if (what == SKIP) return;
     if (what == ADOPT) {

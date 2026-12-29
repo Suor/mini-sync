@@ -761,6 +761,10 @@ impl Daemon {
         let id = self.ix.intern_path(root, &rec.path);
         let e = self.ix.e[id as usize];
         if dead && e.state == ABSENT {
+            // Удалён раньше, чем дошёл: ждать больше нечего.
+            if e.need > 0 {
+                self.finish(e.need as usize - 1);
+            }
             return;
         }
         match self.plan(id, dead, rec.meta(), rec.ver, &rec.target) {

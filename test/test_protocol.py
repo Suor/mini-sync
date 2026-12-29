@@ -10,7 +10,7 @@ from conftest import BIN, Node, until
 
 HELLO, ENTRIES, SYNCED, REQUEST, DATA, END = range(1, 7)
 SEC = 1_000_000_000
-LIVE, FILE = 1, 1
+LIVE, DEAD, FILE = 1, 2, 1
 
 
 def text(s):
@@ -48,8 +48,14 @@ class Peer:
             if not kinds or kind in kinds:
                 return kind, body
 
-    def file(self, path, size, mtime, ver):
-        self.send(ENTRIES, struct.pack("<HBBHQqIIQ", 0, LIVE, FILE, 0o644, size, mtime, 0, ver, 1) + text(path) + text(b""))
+    def file(self, *entry):
+        self.entry(*entry)
+        self.synced()
+
+    def entry(self, path, size, mtime, ver, state=LIVE):
+        self.send(ENTRIES, struct.pack("<HBBHQqIIQ", 0, state, FILE, 0o644, size, mtime, 0, ver, 1) + text(path) + text(b""))
+
+    def synced(self):
         self.send(SYNCED, struct.pack("<Q", 1))
 
     def token(self):
@@ -125,3 +131,13 @@ def test_garbage_closes_only_the_connection(node):
     p = Peer(node.port)
     p.file(b"x", 0, 1, 1)
     until(lambda: "need=1 " in node.ctl("status"))
+
+
+def test_deleted_before_it_arrived(node):
+    node.start()
+    p = Peer(node.port)
+    p.file(b"f", 1, 5 * SEC + 1, 9)
+    p.end(p.token(), 0)
+    until(lambda: "need=1 " in node.ctl("status"))
+    p.file(b"f", 0, 6 * SEC + 1, 10, DEAD)
+    until(lambda: "need=0 " in node.ctl("status"), timeout=5)
