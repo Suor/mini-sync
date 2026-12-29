@@ -2,9 +2,9 @@
 
 **Linux only**, kernel 5.6 or newer.
 
-Folder sync between two laptops: the part of Syncthing we actually use, written three times — in Rust, in
-[Goose](https://aardappel.github.io/goose/) and in C. All three do the same, share the config and the protocol, and any two
-can be paired. The Rust one is released, the other two are kept for comparison.
+Folder sync between two laptops, written three times — in Rust, in [Goose](https://aardappel.github.io/goose/) and in C.
+All three do the same, share the config and the protocol, and any two can be paired. The Rust one is released, the other two
+are kept for comparison.
 
 ## Installing
 
@@ -98,21 +98,20 @@ Commands: `run`, `status`, `list FOLDER`, `rescan`, and `check`, which shows wha
 
 ## What is missing
 
-1. Network compatibility with Syncthing: both sides have to switch at once.
-2. Encryption: run it over a VPN, such as WireGuard or tailscale, or over a network you trust.
-3. More than two devices (for now), a web page, file owners and xattrs.
-4. `{a,b}` rules: a configuration with them is rejected.
-5. A free space reserve: Syncthing stops at the last 1%, this one keeps receiving until `ENOSPC`.
-6. Writing to directories without the `w` permission: the file waits in `status` as an error.
-7. Replacing and deleting files with names longer than ~210 bytes: there is nowhere to put the old version, so the file
+1. Encryption: run it over a VPN, such as WireGuard or tailscale, or over a network you trust.
+2. More than two devices (for now), a web page, file owners and xattrs.
+3. `{a,b}` rules: a configuration with them is rejected.
+4. A free space reserve: it keeps receiving until `ENOSPC`.
+5. Writing to directories without the `w` permission: the file waits in `status` as an error.
+6. Replacing and deleting files with names longer than ~210 bytes: there is nowhere to put the old version, so the file
    stays as it was, with an error in `status`.
 
-`.git` is synced file by file, as in Syncthing: working in one repository on both sides at the same time gives conflicts in
+`.git` is synced file by file: working in one repository on both sides at the same time gives conflicts in
 `.git/index`.
 
 ## Tests
 
-`test/run` runs the scenarios on seven pairs of versions, `test/bench.py` compares with an isolated Syncthing.
+`test/run` runs the scenarios on seven pairs of versions, `test/bench.py` measures speed, CPU and memory.
 
 ## Measurements
 
