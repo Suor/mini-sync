@@ -36,38 +36,19 @@ def free_port():
 
 
 class Node:
-    """У Rust настройка в одном файле, у Goose и C — прежняя, с правилами в самой папке."""
-
-    def __init__(self, kind, home, name, port, peer, peer_port, listens=True):
+    def __init__(self, kind, home, name, port, peer, peer_port):
         self.kind, self.home, self.name, self.port = kind, home, name, port
         self.log = home / "log"
         self.proc = None
         self.dir = home / "work"
         self.dir.mkdir(parents=True)
         self.hosts = f"[hosts]\n{name} = 127.0.0.1:{port}\n{peer} = 127.0.0.1:{peer_port}\n"
-        if kind == "rust":
-            self.own = []
-            self.conf = home / ".config/mini-sync/config"
-            self.state = home / ".local/state/mini-sync"
-            self.versions = home / ".local/share/mini-sync/versions"
-            self.cmd = [BIN[kind], "-n", name]
-            self.conf.parent.mkdir(parents=True)
-        else:
-            self.own = [".stfolder", ".stignore"]
-            self.conf, self.state, self.versions = home / "conf", home / "state", home / "versions"
-            self.cmd = [BIN[kind], "-c", self.conf]
-            link = f"listen 127.0.0.1:{port}\nfrom 127.0.0.1" if listens else f"connect 127.0.0.1:{peer_port}"
-            (home / "folders").write_text("work  work\n")
-            self.conf.write_text(f"name {name}\npeer {peer}\n{link}\nfolders folders\nstate state\nversions versions\n")
-            (self.dir / ".stfolder").mkdir()
-        self.rules([], "")
-
-    def rules(self, own, stignore):
-        """Одни и те же правила: список для Rust и `.stignore` для остальных."""
-        if self.kind == "rust":
-            self.configure({"~/work": own})
-        else:
-            (self.dir / ".stignore").write_text(stignore)
+        self.conf = home / ".config/mini-sync/config"
+        self.state = home / ".local/state/mini-sync"
+        self.versions = home / ".local/share/mini-sync/versions"
+        self.cmd = [BIN[kind], "-n", name]
+        self.conf.parent.mkdir(parents=True)
+        self.configure({"~/work": []})
 
     def configure(self, folders):
         lines = [line for path, rules in folders.items() for line in (f"[{path}]", *rules)]
@@ -110,8 +91,6 @@ class Node:
             for n in dirs + files:
                 p = Path(base, n)
                 rel = str(p.relative_to(dir))
-                if n in self.own:
-                    continue
                 st = p.lstat()
                 if stat.S_ISLNK(st.st_mode):
                     out[rel] = "->" + os.readlink(p)
@@ -129,7 +108,7 @@ class Pair:
     def __init__(self, tmp, kinds):
         a, b = free_port(), free_port()
         self.a = Node(kinds[0], tmp / "a", "aaa", a, "bbb", b)
-        self.b = Node(kinds[1], tmp / "b", "bbb", b, "aaa", a, listens=False)
+        self.b = Node(kinds[1], tmp / "b", "bbb", b, "aaa", a)
 
     def start(self):
         self.a.start()

@@ -4,22 +4,9 @@ import os;
 import sys;
 import bytes;
 import rules;
+import config;
 import index;
 
-struct Folder { name: u8[..128], root: u8[..1024], rules: Rules = Rules { .. }, hash: u64 = 0, stopped: bool = false, err: u8[..512] = "" }
-struct Config {
-    name: u8[..128],
-    peer: u8[..128],
-    listen: bool,
-    ip: u32,
-    port: i32,
-    from: u32,
-    state: u8[..1024],
-    versions: u8[..1024],
-}
-
-var cfg: Config;
-var folders: Folder[>..];
 var me = 0;
 
 const IN_MODIFY: u32 = 0x2;
@@ -50,7 +37,7 @@ var greeted = false;
 var changed: u32[>..];
 var changed_head = 0;
 
-struct Sub { id: u32, rule: i64 }
+struct Sub { id: u32, gate: i64 }
 // Общие для всей рекурсии: у каждого уровня свой хвост.
 var subs: Sub[>..<];
 var path: u8[>..];
@@ -62,7 +49,6 @@ fn is_temp(name: const u8[:]) -> bool {
     starts_with(name, ".mini-sync.")
         || ends_with(name, ".tmp") && (starts_with(name, ".syncthing.") || starts_with(name, "~syncthing~"))
 }
-fn is_internal(name: const u8[:]) -> bool { name == ".stignore" || name == ".stfolder" || name == ".stversions" }
 
 fn stop_folder(f: i64, why: const u8[:]) {
     let d .= folders[f];
@@ -139,17 +125,16 @@ recursive fn bury_children(id: u32) {
     }
 }
 
-recursive fn hide(id: u32, deep: bool) {
+recursive fn hide(id: u32) {
     let e .= ents[id];
     if e.state == LIVE {
         e.state = HIDDEN;
         log_entry(id);
     }
-    guard deep else { return; }
     unwatch(id);
     var c = e.child;
     while c != NIL {
-        hide(c, true);
+        hide(c);
         c = ents[c].next;
     }
 }
@@ -210,21 +195,11 @@ fn has_live_child(id: u32) -> bool {
 }
 
 // Разбирает одно имя каталога; его путь — в path, подкаталоги складывает в subs.
-fn scan_name(f: i64, id: u32, dir: i32, name: const u8[:], is_dir: bool, above: i64) {
-    let r .= folders[f].rules;
-    let k = r.first(path, above);
-    if r.ignored(k) {
-        let enter = is_dir && r.can_reenter(path, k);
+fn scan_name(f: i64, id: u32, dir: i32, name: const u8[:], is_dir: bool, up: i64) {
+    let g = step(folders[f].rules, up, path, is_dir);
+    if g == SHUT {
         let known = find_child(id, name);
-        if known != NIL { hide(known, !enter); }
-        if enter {
-            let c = intern(id, name);
-            let e .= ents[c];
-            e.kind = DIR;
-            e.seen = true;
-            if e.state == ABSENT { e.state = HIDDEN; }
-            subs.push(Sub { c, k });
-        }
+        if known != NIL { hide(known); }
         return;
     }
     var m = Meta { .. };
@@ -232,11 +207,11 @@ fn scan_name(f: i64, id: u32, dir: i32, name: const u8[:], is_dir: bool, above: 
     let c = intern(id, name);
     ents[c].seen = true;
     observe(c, m, dir, name);
-    if m.kind == DIR { subs.push(Sub { c, k }); }
+    if m.kind == DIR { subs.push(Sub { c, g }); }
 }
 
 // Сверяет каталог, путь которого лежит в path; вниз идёт при full и туда, где ещё нет наблюдения.
-recursive fn scan_dir(f: i64, id: u32, dir: i32, above: i64, full: bool) -> i64 {
+recursive fn scan_dir(f: i64, id: u32, dir: i32, up: i64, full: bool) -> i64 {
     // Наблюдение раньше чтения, иначе созданное между ними потеряется.
     watch(id, dir);
     let mark = subs.len;
@@ -261,9 +236,8 @@ recursive fn scan_dir(f: i64, id: u32, dir: i32, above: i64, full: bool) -> i64 
                 if starting && starts_with(name, ".mini-sync.") { ms_unlink(dir, name); }
                 continue;
             }
-            if base == 0 && is_internal(name) { continue; }
             enter_path(base, name);
-            scan_name(f, id, dir, name, rec[18] == 4, above);
+            scan_name(f, id, dir, name, rec[18] == 4, up);
         }
     }
     var c = ents[id].child;
@@ -278,7 +252,7 @@ recursive fn scan_dir(f: i64, id: u32, dir: i32, above: i64, full: bool) -> i64 
         let sub = ms_open_sub(dir, name_of(s.id));
         if sub < 0 { continue; }
         enter_path(base, name_of(s.id));
-        let e = scan_dir(f, s.id, sub as! i32, s.rule, full);
+        let e = scan_dir(f, s.id, sub as! i32, s.gate, full);
         ms_close(sub as! i32);
         if e < 0 { stop_folder_with(f, e); }
     }
@@ -318,39 +292,35 @@ recursive fn parent_dir(id: u32, create: bool) -> i64 {
     return fd;
 }
 
-// Без маркера пустой корень выглядел бы как удаление всего.
-fn alive(f: i64) -> bool {
-    let root = folders[f].root[..];
-    var m = Meta { .. };
-    if ms_stat(-100, str(root, "/.stfolder"), m) < 0 && ms_stat(-100, str(root, "/.git"), m) < 0 {
-        stop_folder(f, "no .stfolder or .git marker");
-        return false;
+fn has_files(root: i64) -> bool {
+    for id in folders.len..ents.len {
+        if ents[id].state == LIVE && root_of(id as! u32) == root { return true; }
     }
-    // Переименование в архив, syncfs пачки и порядок записи журнала верны в пределах одной ФС.
-    if ms_dev(root) != ms_dev(cfg.versions) {
-        stop_folder(f, "not on the same filesystem as versions");
-        return false;
-    }
-    return true;
+    return false;
 }
 
-// Перечитывает правила; true, если они поменялись хоть где-то.
-fn reload_rules() -> bool {
-    pats.clear();
-    pat_text.clear();
-    var sum: u64 = 0;
-    for &d, f in folders {
-        var err: u8[>..] = [];
-        d.rules = load_rules(d.root, err);
-        // Без правил уехало бы и то, что они закрывают.
-        if err.len > 0 { stop_folder(f, err); continue; }
-        let h = xxh64(rule_src, 0);
-        if d.stopped || h != d.hash { rescan = true; }
-        d.hash = h;
-        d.stopped = false;
-        sum = xxh64(rule_src, xxh64(d.name, sum));
+// Пустой или пропавший корень, в котором были файлы, скорее не подключён, чем очищен.
+fn alive(f: i64) -> bool {
+    let root = folders[f].root[..];
+    var full = ms_filled(root);
+    if full == ENOENT && !has_files(f) {
+        for ch, i in root { if ch == '/' && i > 0 { make_dir(root[..i]); } }
+        make_dir(root);
+        full = ms_filled(root);
     }
-    return set_rules_hash(sum);
+    if full == 0 && has_files(f) {
+        stop_folder(f, "folder became empty: not telling the peer to delete everything");
+    } else if full == ENOENT {
+        stop_folder(f, "folder disappeared");
+    } else if full < 0 {
+        stop_folder_with(f, full);
+    } else if ms_dev(root) != ms_dev(versions_dir) {
+        // Переименование в архив, syncfs пачки и порядок записи журнала верны в пределах одной ФС.
+        stop_folder(f, "not on the same filesystem as old versions");
+    } else {
+        return true;
+    }
+    return false;
 }
 
 fn scan_all() {
@@ -358,7 +328,7 @@ fn scan_all() {
         if d.stopped || !alive(f) { continue; }
         let dir = open_id(f as! u32);
         path.clear();
-        let e = if dir < 0 { dir } else { scan_dir(f, f as! u32, dir as! i32, d.rules.none(), true) };
+        let e = if dir < 0 { dir } else { scan_dir(f, f as! u32, dir as! i32, OPEN, true) };
         if dir >= 0 { ms_close(dir as! i32); }
         if e < 0 { stop_folder_with(f, e); }
     }
@@ -446,12 +416,10 @@ fn on_event(wd: u32, mask: u32, name: const u8[:]) {
     path.clear();
     put_path(path, id);
     enter_path(path.len, name);
-    let r .= folders[root_of(id)].rules;
-    let k = r.first_deep(path);
-    if r.ignored(k) && !(is_dir && r.can_reenter(path, k)) { return; }
+    if gate(folders[root_of(id)].rules, path, is_dir) == SHUT { return; }
     mark_dirty(id);
     // Новое имя ждёт удаления старого: вместе с ним получатель возьмёт содержимое у себя.
-    if closed && !(ents[id].parent == id && is_internal(name)) { hurry(intern(id, name)); }
+    if closed { hurry(intern(id, name)); }
 }
 
 fn scan_one(id: u32) -> bool {
@@ -504,10 +472,8 @@ fn flush_dirty() {
         }
         path.clear();
         put_path(path, id);
-        let r .= folders[f].rules;
-        let above = if path.len == 0 { r.none() } else { r.first_deep(path) };
         let dir = open_id(id);
-        let res = if dir < 0 { dir } else { scan_dir(f, id, dir as! i32, above, false) };
+        let res = if dir < 0 { dir } else { scan_dir(f, id, dir as! i32, gate(folders[f].rules, path, true), false) };
         if dir >= 0 { ms_close(dir as! i32); }
         if res < 0 && e.parent != id && e.state == LIVE { mark_dirty(e.parent); }
     }

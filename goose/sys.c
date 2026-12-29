@@ -1,6 +1,7 @@
 // Системные вызовы для Goose: срез приходит как { data, len }, ошибка возвращается как -errno.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/openat2.h>
@@ -130,6 +131,25 @@ int64_t ms_fsync(int32_t fd) { return R(fsync(fd)); }
 int64_t ms_syncfs(int32_t fd) { return R(syncfs(fd)); }
 int64_t ms_dev(S path) { Z(p, path); struct stat st; return stat(p, &st) < 0 ? -errno : (int64_t)st.st_dev; }
 void ms_start_write(int32_t fd) { sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE); }
+// 1 — в каталоге что-то есть, 0 — пуст.
+int64_t ms_filled(S path) {
+    Z(p, path);
+    DIR *d = opendir(p);
+    if (!d) return -errno;
+    struct dirent *e;
+    while ((e = readdir(d)) && (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")));
+    closedir(d);
+    return !!e;
+}
+// Запускает программу заново с теми же аргументами.
+void ms_restart(void) {
+    static char line[128 << 10], *args[64];
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    ssize_t n = read(fd, line, sizeof line - 1);
+    char *p = line;
+    for (int i = 0; p < line + n && i < 63; p += strlen(p) + 1) args[i++] = p;
+    execvp(*args, args);
+}
 int64_t ms_getdents(int32_t fd, S b) { return R(syscall(SYS_getdents64, fd, b.data, b.len)); }
 int64_t ms_realpath(S path, S out) {
     Z(p, path);
@@ -158,8 +178,10 @@ int64_t ms_listen(uint32_t ip, int32_t port) {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), on = 1;
     struct sockaddr_in a = addr(ip, port);
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
-    if (bind(fd, (void *)&a, sizeof a) < 0) return -errno;
-    return listen(fd, 8) < 0 ? -errno : fd;
+    if (!bind(fd, (void *)&a, sizeof a) && !listen(fd, 8)) return fd;
+    int e = errno;
+    close(fd);
+    return -e;
 }
 int64_t ms_accept(int32_t l, uint32_t *ip) {
     struct sockaddr_in a = { 0 };

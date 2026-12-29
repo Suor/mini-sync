@@ -106,6 +106,7 @@ const char *reason(i64 e) {
     case E_TORN: return "corrupted stream";
     case E_CLOSED: return "connection closed";
     case E_WRONG: return "wrong peer or version";
+    case E_CONFIG: return "new config";
     }
     return strerror(-e);
 }

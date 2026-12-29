@@ -18,7 +18,7 @@ static bool starting = true;
 u32 *changed;
 size_t changed_head, nchanged;
 
-typedef struct { u32 id, rule; } Sub;
+typedef struct { u32 id; Gate gate; } Sub;
 // Общие для всей рекурсии: у каждого уровня свой хвост.
 static Sub *subs;
 static size_t nsubs;
@@ -35,19 +35,15 @@ void init_scan(void) {
 }
 
 static bool starts(const char *s, size_t len, const char *with) { return len >= strlen(with) && !memcmp(s, with, strlen(with)); }
-static bool equals(const char *s, size_t len, const char *to) { return len == strlen(to) && !memcmp(s, to, len); }
 
 bool is_temp(const char *name, size_t len) {
     return starts(name, len, ".mini-sync.")
         || len > 4 && !memcmp(name + len - 4, ".tmp", 4) && (starts(name, len, ".syncthing.") || starts(name, len, "~syncthing~"));
 }
-bool is_internal(const char *name, size_t len) {
-    return equals(name, len, ".stignore") || equals(name, len, ".stfolder") || equals(name, len, ".stversions");
-}
 
 static void stop_folder(Folder *f, const char *why) {
     f->stopped = true;
-    if (why != f->err) snprintf(f->err, sizeof f->err, "%s", why);
+    snprintf(f->err, sizeof f->err, "%s", why);
 }
 
 void announce(u32 id) {
@@ -107,14 +103,13 @@ static void bury(u32 id) {
     bury_children(id);
 }
 
-static void hide(u32 id, bool deep) {
+static void hide(u32 id) {
     if (ents[id].state == LIVE) {
         ents[id].state = HIDDEN;
         log_entry(id);
     }
-    if (!deep) return;
     unwatch(id);
-    for (u32 c = ents[id].child; c != NIL; c = ents[c].next) hide(c, true);
+    for (u32 c = ents[id].child; c != NIL; c = ents[c].next) hide(c);
 }
 
 static void revive(u32 id) {
@@ -169,20 +164,11 @@ static bool has_live_child(u32 id) {
 }
 
 // Разбирает одно имя каталога; его путь — в path, подкаталоги складывает в subs.
-static void scan_name(Rules r, u32 id, int dir, const char *name, size_t len, size_t plen, bool is_dir, u32 above) {
-    u32 k = first_rule(r, path, plen, above);
-    if (ignored(r, k)) {
-        bool enter = is_dir && can_reenter(r, path, plen, k);
+static void scan_name(const Rules *r, u32 id, int dir, const char *name, size_t len, size_t plen, bool is_dir, Gate up) {
+    Gate g = step(r, up, path, plen, is_dir);
+    if (g == SHUT) {
         u32 known = find_child(id, name, len);
-        if (known != NIL) hide(known, !enter);
-        if (enter) {
-            u32 c = intern(id, name, len);
-            Entry *e = &ents[c];
-            e->kind = K_DIR;
-            e->seen = true;
-            if (e->state == ABSENT) e->state = HIDDEN;
-            subs[nsubs++] = (Sub){ c, k };
-        }
+        if (known != NIL) hide(known);
         return;
     }
     Meta m;
@@ -190,11 +176,11 @@ static void scan_name(Rules r, u32 id, int dir, const char *name, size_t len, si
     u32 c = intern(id, name, len);
     ents[c].seen = true;
     observe(c, m, dir, name);
-    if (m.kind == K_DIR) subs[nsubs++] = (Sub){ c, k };
+    if (m.kind == K_DIR) subs[nsubs++] = (Sub){ c, g };
 }
 
 // Сверяет каталог, путь которого — первые base байт path; вниз идёт при full и туда, где ещё нет наблюдения.
-static int scan_dir(Folder *f, u32 id, int dir, size_t base, u32 above, bool full) {
+static int scan_dir(Folder *f, u32 id, int dir, size_t base, Gate up, bool full) {
     // Наблюдение раньше чтения, иначе созданное между ними потеряется.
     watch(id, dir);
     size_t mark = nsubs;
@@ -206,15 +192,14 @@ static int scan_dir(Folder *f, u32 id, int dir, size_t base, u32 above, bool ful
             at += d->d_reclen;
             const char *name = d->d_name;
             size_t len = strlen(name);
-            if (equals(name, len, ".") || equals(name, len, "..")) continue;
+            if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
             empty = false;
             if (is_temp(name, len)) {
                 if (starting && starts(name, len, ".mini-sync.")) unlinkat(dir, name, 0);
                 continue;
             }
-            if (!base && is_internal(name, len)) continue;
             size_t plen = enter_path(base, name, len);
-            if (plen) scan_name(f->rules, id, dir, name, len, plen, d->d_type == DT_DIR, above);
+            if (plen) scan_name(&f->rules, id, dir, name, len, plen, d->d_type == DT_DIR, up);
         }
     }
     if (n < 0) {
@@ -231,7 +216,7 @@ static int scan_dir(Folder *f, u32 id, int dir, size_t base, u32 above, bool ful
         if (!full && ents[s.id].wd >= 0) continue;
         int sub = openat(dir, name_of(s.id), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (sub < 0) continue;
-        int e = scan_dir(f, s.id, sub, enter_path(base, name_of(s.id), ents[s.id].name_len), s.rule, full);
+        int e = scan_dir(f, s.id, sub, enter_path(base, name_of(s.id), ents[s.id].name_len), s.gate, full);
         close(sub);
         if (e < 0) stop_folder(f, reason(e));
     }
@@ -272,43 +257,44 @@ int parent_dir(u32 id, bool create) {
     return dir_fd = fd;
 }
 
-// Без маркера пустой корень выглядел бы как удаление всего.
-static bool alive(Folder *f) {
-    char a[2 * PATH], b[2 * PATH];
-    snprintf(a, sizeof a, "%s/.stfolder", f->root);
-    snprintf(b, sizeof b, "%s/.git", f->root);
-    struct stat root, versions;
-    // Переименование в архив, syncfs пачки и порядок записи журнала верны в пределах одной ФС.
-    if (access(a, F_OK) && access(b, F_OK)) stop_folder(f, "no .stfolder or .git marker");
-    else if (stat(f->root, &root) || stat(cfg.versions, &versions) || root.st_dev != versions.st_dev) stop_folder(f, "not on the same filesystem as versions");
-    else return true;
+static bool has_files(u32 root) {
+    for (u32 id = nfolders; id < nents; id++)
+        if (ents[id].state == LIVE && root_of(id) == root) return true;
     return false;
 }
 
-// Перечитывает правила; true, если они поменялись хоть где-то.
-bool reload_rules(void) {
-    drop_rules();
-    u64 sum = 0;
-    for (Folder *f = folders; f < folders + nfolders; f++) {
-        // Без правил уехало бы и то, что они закрывают.
-        if (!load_rules(f->root, &f->rules, f->err, sizeof f->err)) {
-            stop_folder(f, f->err);
-            continue;
-        }
-        u64 h = xxh64(rule_src.p, rule_src.len, 0);
-        if (f->stopped || h != f->hash) rescan = true;
-        f->hash = h;
-        f->stopped = false;
-        sum = xxh64(rule_src.p, rule_src.len, xxh64(f->name, strlen(f->name), sum));
+// 1 — в каталоге что-то есть, 0 — пуст.
+static int filled(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return -errno;
+    struct dirent *e;
+    while ((e = readdir(d)) && (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")));
+    closedir(d);
+    return !!e;
+}
+
+// Пустой или пропавший корень, в котором были файлы, скорее не подключён, чем очищен.
+static bool alive(Folder *f) {
+    int full = filled(f->root);
+    if (full == -ENOENT && !has_files(f - folders)) {
+        make_parents(f->root);
+        full = mkdir(f->root, 0755) ? -errno : 0;
     }
-    return set_rules_hash(sum);
+    struct stat root, versions;
+    if (!full && has_files(f - folders)) stop_folder(f, "folder became empty: not telling the peer to delete everything");
+    else if (full == -ENOENT) stop_folder(f, "folder disappeared");
+    else if (full < 0) stop_folder(f, strerror(-full));
+    // Переименование в архив, syncfs пачки и порядок записи журнала верны в пределах одной ФС.
+    else if (stat(f->root, &root) || stat(versions_dir, &versions) || root.st_dev != versions.st_dev) stop_folder(f, "not on the same filesystem as old versions");
+    else return true;
+    return false;
 }
 
 void scan_all(void) {
     for (u32 i = 0; i < nfolders; i++) {
         Folder *f = &folders[i];
         if (f->stopped || !alive(f)) continue;
-        int dir = open_id(i), e = dir < 0 ? dir : scan_dir(f, i, dir, 0, f->rules.n, true);
+        int dir = open_id(i), e = dir < 0 ? dir : scan_dir(f, i, dir, 0, OPEN, true);
         if (dir >= 0) close(dir);
         if (e < 0) stop_folder(f, reason(e));
     }
@@ -378,12 +364,10 @@ static void on_event(const struct inotify_event *ev) {
     }
     size_t plen = enter_path(path_of(id, path), ev->name, len);
     if (!plen) return;
-    Rules r = folders[root_of(id)].rules;
-    u32 k = first_deep(r, path, plen);
-    if (ignored(r, k) && !(is_dir && can_reenter(r, path, plen, k))) return;
+    if (gate(&folders[root_of(id)].rules, path, plen, is_dir) == SHUT) return;
     mark_dirty(id);
     // Новое имя ждёт удаления старого: вместе с ним получатель возьмёт содержимое у себя.
-    if (closed && !(is_root(id) && is_internal(ev->name, len))) hurry(intern(id, ev->name, len));
+    if (closed) hurry(intern(id, ev->name, len));
 }
 
 void read_events(void) {
@@ -444,8 +428,7 @@ void flush_dirty(void) {
         }
         Folder *f = &folders[root];
         size_t len = path_of(id, path);
-        u32 above = len ? first_deep(f->rules, path, len) : f->rules.n;
-        int dir = open_id(id), r = dir < 0 ? dir : scan_dir(f, id, dir, len, above, false);
+        int dir = open_id(id), r = dir < 0 ? dir : scan_dir(f, id, dir, len, gate(&f->rules, path, len, true), false);
         if (dir >= 0) close(dir);
         if (r < 0 && !is_root(id) && e->state == LIVE) mark_dirty(e->parent);
     }

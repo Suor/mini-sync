@@ -5,6 +5,8 @@ import dictionary;
 import sys;
 import bytes;
 import rules;
+import config;
+import check;
 import index;
 import scan;
 import pull;
@@ -20,6 +22,9 @@ const TICK = 60000;
 const RESCAN = 3600000;
 const CLEANUP = 86400000;
 
+var file: u8[>..];
+var config_err: u8[>..];
+
 const POLLIN: i16 = 1;
 const POLLOUT: i16 = 4;
 
@@ -34,6 +39,7 @@ fn put_status(out: u8[>..]&) {
     let quiet = peer.has_synced && peer.cursor >= peer.end && changed.len == 0 && outb.len == 0;
     format(out, "peer=", if !greeted { "offline" } else if quiet { "online" } else { "syncing" },
            " watches=", watches, " pending=", dirty.len, "\n");
+    if config_err.len > 0 { format(out, "    previous config stays in force: ", config_err, "\n"); }
     if watch_err < 0 { format(out, "    inotify: errno ", -watch_err, "\n"); }
     var files: i64[>..] = [];
     var waits: i64[>..] = [];
@@ -57,7 +63,7 @@ fn put_status(out: u8[>..]&) {
         if n.st == FAILED { errors[root_of(n.id)] += 1; }
     }
     for &d, f in folders {
-        column(out, d.name, 18);
+        column(out, show(d.name), 32);
         column(out, if d.stopped { " stopped" } else { " ok" }, 11);
         out.append(" files=");
         column(out, str(files[f]), 7);
@@ -136,7 +142,7 @@ fn clean_dir(dir: const u8[:], dirs: u8[>..]&) {
 fn clean_versions() {
     var dirs: u8[>..] = [];
     var ends: i64[>..] = [];
-    format(dirs, cfg.versions, "\n");
+    format(dirs, versions_dir, "\n");
     var at = 0;
     while at < dirs.len {
         let end = at + position(dirs[at..], '\n');
@@ -151,72 +157,23 @@ fn clean_versions() {
     }
 }
 
-// Относительный путь — от $HOME.
-fn full_path(s: const u8[:]) -> u8[>..] {
-    var out: u8[>..] = [];
-    let tail = if starts_with(s, "~/") { s[2..] } else { s };
-    if !starts_with(tail, "/") {
-        home_dir(out);
-        out.push('/');
+// Начинает заново с новой настройкой; негодная не меняет ничего.
+fn reload() {
+    var new = Config { .. };
+    var list: Folder[>..] = [];
+    var err: u8[>..] = [];
+    let mark = pats.len;
+    draft_config(file, cfg.name, new, list, err);
+    if err.len == 0 && new.hash != cfg.hash {
+        disconnect(E_CONFIG, true);
+        save();
+        ms_restart();
+        die("restart failed");
     }
-    out.append(tail);
-    return out;
-}
-
-fn each_setting<F>(text: const u8[:]) {
-    for raw in split(text, '\n') {
-        let line = trim(raw);
-        if line.len == 0 || line[0] == '#' { continue; }
-        var n = 0;
-        while n < line.len && line[n] != ' ' && line[n] != '\t' { n += 1; }
-        F(line[..n], trim(line[n..]));
-    }
-}
-
-fn load_config(file: const u8[:]) {
-    var text: u8[>..] = [];
-    if !read_file(file, text) { die(str(file, ": cannot read")); }
-    var connect = false;
-    each_setting(text) { key, val =>
-        var ok = true;
-        if key == "name" {
-            cfg.name.append(val);
-        } else if key == "peer" {
-            cfg.peer.append(val);
-        } else if key == "listen" || key == "connect" {
-            let host, port_text, _ = split_once(val, ':');
-            let ip = ms_ip(host);
-            let port, good = parse_int(port_text);
-            ok = ip >= 0 && good && !cfg.listen && !connect;
-            cfg.ip = ip as! u32;
-            cfg.port = port as! i32;
-            if key == "listen" { cfg.listen = true; } else { connect = true; }
-        } else if key == "from" {
-            ok = ms_ip(val) >= 0;
-            cfg.from = ms_ip(val) as! u32;
-        } else if key == "state" {
-            cfg.state.append(full_path(val));
-        } else if key == "versions" {
-            cfg.versions.append(full_path(val));
-        } else if key == "folders" {
-            var list: u8[>..] = [];
-            ok = read_file(full_path(val), list);
-            each_setting(list) { name, rel => add_folder(name, full_path(rel)); };
-        } else {
-            ok = false;
-        }
-        if !ok { die(str(file, ": ", key, " ", val)); }
-    };
-    if cfg.name.len == 0 || cfg.peer.len == 0 || cfg.name == cfg.peer || folders.len == 0 {
-        die(str(file, ": needs different name and peer, and folders"));
-    }
-    if cfg.listen == connect || cfg.listen != (cfg.from != 0) { die(str(file, ": needs either listen with from, or connect")); }
-    if cfg.state.len == 0 || cfg.versions.len == 0 { die(str(file, ": needs state and versions")); }
-}
-
-fn add_folder(name: const u8[:], root: const u8[:]) {
-    let n = ms_realpath(root, scratch);
-    folders.push(Folder { name: name, root: if n < 0 { root } else { scratch[..n] } });
+    pats.resize(mark);
+    if err.len > 0 && err != config_err { say(str("previous config stays in force: ", err)); }
+    config_err.clear();
+    config_err.append(err);
 }
 
 fn make_all(dir: const u8[:]) {
@@ -247,7 +204,9 @@ fn accept_peer(listener: i32) {
         var ip: u32 = 0;
         let fd = ms_accept(listener, ip);
         if fd < 0 { return; }
-        if ip != cfg.from {
+        // Встречные вызовы: обе стороны должны оставить один и тот же, звонок старшего по имени.
+        let crossed = me == 1 && peer.connected && !greeted && !peer.incoming;
+        if ip != cfg.peer_ip || crossed {
             ms_close(fd as! i32);
             continue;
         }
@@ -255,18 +214,26 @@ fn accept_peer(listener: i32) {
         disconnect(E_CLOSED, true);
         ms_tune(fd as! i32);
         peer.fd = fd as! i32;
+        peer.incoming = true;
         greet();
     }
 }
 
+// Следит за каталогом файла настройки; отдельно, потому что он может быть и синхронизируемым.
+fn watch_config() -> i32 {
+    let fd = ms_inotify() as! i32;
+    let path = real(file);
+    let slash = rfind(path, "/");
+    ms_watch(fd, if slash < 0 { "." } else { path[..slash + 1] }, IN_CLOSE_WRITE | IN_MOVED_TO);
+    return fd;
+}
+
 fn run(ctl: i32) {
     var listener: i32 = -1;
-    if cfg.listen {
-        let l = ms_listen(cfg.ip, cfg.port);
-        if l < 0 { die(str("listen: errno ", -l)); }
-        listener = l as! i32;
-    }
-    reload_rules();
+    let config_ino = watch_config();
+    var sum: u64 = 0;
+    for &d in folders { sum = sum_rules(d.rules, xxh64(d.name, sum)); }
+    set_rules_hash(sum);
     scan_all();
     trim_memory();
     var now = ms_mono();
@@ -276,11 +243,24 @@ fn run(ctl: i32) {
     var dial = now;
     var next_events = now;
     var pace = EVENTS_FIRST;
+    var next_bind = now;
+    var config_due = now;
+    // Разные сроки, чтобы встречные вызовы не сталкивались раз за разом.
+    let first_redial = if me == 1 { 1000 } else { 2000 };
+    var redial = first_redial;
     loop {
         now = ms_mono();
+        // Адрес может появиться позже программы: сеть при включении поднимается не сразу.
+        if listener < 0 && now >= next_bind {
+            next_bind = now + RECONNECT;
+            listener = max(ms_listen(cfg.ip, cfg.port), -1) as! i32;
+        }
         if now >= tick {
             tick = now + TICK;
-            if reload_rules() { disconnect(E_CLOSED, false); }
+            for &d in folders {
+                if d.stopped { rescan = true; }
+                d.stopped = false;
+            }
             retry_failed();
         }
         if now >= next_scan || rescan {
@@ -291,14 +271,18 @@ fn run(ctl: i32) {
             cleanup = now + CLEANUP;
             clean_versions();
         }
+        if config_due >= 0 && now >= config_due {
+            config_due = -1;
+            reload();
+        }
         if quick.len > 0 { flush_quick(); }
         if first_event >= 0 && now >= min(last_event + SETTLE, first_event + SETTLE_MAX) {
             flush_dirty();
             retry_failed();
         }
-        if peer.fd < 0 && !cfg.listen && now >= dial {
+        if peer.fd < 0 && now >= dial {
             dial = now + RECONNECT;
-            peer.fd = max(ms_connect(cfg.ip, cfg.port), -1) as! i32;
+            peer.fd = max(ms_connect(cfg.peer_ip, cfg.peer_port), -1) as! i32;
         }
         if greeted {
             pull();
@@ -311,18 +295,21 @@ fn run(ctl: i32) {
 
         var due = min(min(tick, next_scan), cleanup);
         if first_event >= 0 { due = min(due, min(last_event + SETTLE, first_event + SETTLE_MAX)); }
-        if peer.fd < 0 && !cfg.listen { due = min(due, dial); }
+        if peer.fd < 0 { due = min(due, dial); }
+        if listener < 0 { due = min(due, next_bind); }
+        if config_due >= 0 { due = min(due, config_due); }
         let calm = now >= next_events;
         if !calm { due = min(due, next_events); }
         // Буфер ушёл весь, а слать ещё есть что: сокет об этом не разбудит.
         let more = serve_head < serves.len || peer.cursor < peer.end || changed_head < changed.len;
         if rescan || greeted && queued() == 0 && more { due = now; }
         let want = if !peer.connected { POLLOUT } else if queued() > 0 { POLLIN | POLLOUT } else { POLLIN };
-        var fds: PollFd[4] = [
+        var fds: PollFd[5] = [
             PollFd { fd: if calm { ino } else { -1 }, events: POLLIN },
             PollFd { fd: ctl, events: POLLIN },
             PollFd { fd: listener, events: POLLIN },
             PollFd { fd: peer.fd, events: want },
+            PollFd { fd: config_ino, events: POLLIN },
         ];
         ms_poll(fds, max(due - ms_mono(), 0));
 
@@ -332,6 +319,10 @@ fn run(ctl: i32) {
             pace = if t > next_events + EVENTS_EVERY { EVENTS_FIRST } else { min(pace * 2, EVENTS_EVERY) };
             next_events = t + pace;
         }
+        if fds[4].revents != 0 {
+            while ms_read(config_ino, scratch) > 0 {}
+            config_due = ms_mono() + SETTLE;
+        }
         if fds[1].revents != 0 {
             let c = ms_accept_unix(ctl);
             if c >= 0 { control(c as! i32); }
@@ -339,7 +330,9 @@ fn run(ctl: i32) {
         if fds[3].revents != 0 {
             let e = on_socket(fds[3].revents);
             if e < 0 {
-                dial = ms_mono() + (if greeted { 1000 } else { RECONNECT });
+                if greeted || peer.incoming { redial = first_redial; }
+                dial = ms_mono() + redial;
+                redial = min(redial * 2, RECONNECT);
                 disconnect(e, true);
             }
         }
@@ -349,30 +342,64 @@ fn run(ctl: i32) {
 
 fn main() {
     let argv = args();
+    init_dirs();
+    format(file, home, "/.config/mini-sync/config");
+    var host: u8[>..] = [];
+    read_file("/proc/sys/kernel/hostname", host);
+    let short, _, _ = split_once(trim(host), '.');
+    var name: u8[>..] = [];
+    name.append(short);
     var first = 1;
-    var file: u8[>..] = [];
-    if argv.len > 2 && argv[1] == "-c" {
-        file.append(argv[2]);
-        first = 3;
-    } else {
-        file.append(full_path(".config/mini-sync.conf"));
+    while argv.len > first + 2 && (argv[first] == "-c" || argv[first] == "-n") {
+        let value = argv[first + 1];
+        if argv[first] == "-c" {
+            file.clear();
+            file.append(value);
+        } else {
+            name.clear();
+            name.append(value);
+        }
+        first += 2;
     }
-    if argv.len <= first {
-        say("mini-sync [-c FILE] run | status | list FOLDER | rescan");
-        exit(2);
-    }
-    load_config(file);
-    let sock = str(cfg.state, "/sock");
-    if argv[first] != "run" {
-        var line: u8[>..] = [];
-        line.join(argv[first..], " ");
-        line.push('\n');
-        ask_daemon(sock, line);
+    let count = argv.len - first;
+    let cmd = if count > 0 { argv[first] } else { "" };
+    let sock = str(state_dir, "/sock");
+    var err: u8[>..] = [];
+    if count == 1 && cmd == "check" {
+        var old: Folder[>..] = [];
+        var new: Folder[>..] = [];
+        var unused = Config { .. };
+        current_config(name, unused, old, err);
+        if err.len == 0 { draft_config(file, name, unused, new, err); }
+        if err.len > 0 { die(err); }
+        check(old, new);
         return;
     }
-    make_all(cfg.state);
-    make_all(cfg.versions);
-    if ms_lock(str(cfg.state, "/lock")) < 0 { die("already running"); }
+    if count == 1 && (cmd == "status" || cmd == "rescan") {
+        ask_daemon(sock, str(cmd, "\n"));
+        return;
+    }
+    if count == 2 && cmd == "list" {
+        // Оболочка раскрывает `~/` сама.
+        let folder = trim_slashes(argv[first + 1]);
+        let inner = below(home, folder);
+        ask_daemon(sock, str("list ", if folder == home || inner.len > 0 { inner } else { folder }, "\n"));
+        return;
+    }
+    if count != 1 || cmd != "run" {
+        say("mini-sync [-c FILE] [-n HOSTNAME] run | check | status | list FOLDER | rescan");
+        exit(2);
+    }
+    make_all(state_dir);
+    make_all(versions_dir);
+    if ms_lock(str(state_dir, "/lock")) < 0 { die("already running"); }
+    // О негодном файле скажет `status`: из-за опечатки синхронизация не встаёт.
+    load_config(file, name, cfg, folders, err);
+    if err.len > 0 {
+        folders.clear();
+        var old_err: u8[>..] = [];
+        if !current_config(name, cfg, folders, old_err) || old_err.len > 0 { die(err); }
+    }
     let ctl = ms_unix(sock, true);
     if ctl < 0 { die("cannot create the control socket"); }
     me = if compare(cfg.name, cfg.peer) > 0 { 1 } else { 0 };
@@ -382,7 +409,7 @@ fn main() {
         add_root();
         roots.push(d.name);
     }
-    jpath.append(str(cfg.state, "/journal"));
+    jpath.append(str(state_dir, "/journal"));
     open_journal(roots);
     run(ctl as! i32);
 }

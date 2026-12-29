@@ -1,4 +1,4 @@
-"""Настройка одним файлом: только у версии на Rust."""
+"""Настройка одним файлом."""
 import os
 import subprocess
 
@@ -6,7 +6,7 @@ import pytest
 
 from conftest import BIN, free_port, until
 
-RUST = pytest.mark.parametrize("pair", [("rust", "rust")], indirect=True, ids="-".join)
+EACH = pytest.mark.parametrize("pair", [(k, k) for k in BIN], indirect=True, ids="-".join)
 CONFIG = {"~/.config/mini-sync": []}
 
 
@@ -19,7 +19,6 @@ def files(dir):
     return sorted(str(p.relative_to(dir)) for p in dir.rglob("*") if p.is_file())
 
 
-@RUST
 def test_folder_added_in_one_place(pair):
     a, b = pair.a, pair.b
     b.hosts = a.hosts
@@ -37,7 +36,6 @@ def test_folder_added_in_one_place(pair):
     assert files(b.home / "new") == ["back", "dir/f"]
 
 
-@RUST
 def test_broken_config_changes_nothing(pair):
     a, b = pair.a, pair.b
     pair.start()
@@ -53,7 +51,7 @@ def test_broken_config_changes_nothing(pair):
     until(lambda: warnings() == 0)
 
 
-@RUST
+@EACH
 def test_closed_dirs_are_entered_only_by_path(pair):
     a = pair.a
     a.configure({
@@ -76,7 +74,7 @@ def test_closed_dirs_are_entered_only_by_path(pair):
     assert a.ctl("status").split()[1] == "watches=14"
 
 
-@RUST
+@EACH
 def test_later_rule_closes_what_earlier_opened(pair):
     a = pair.a
     a.configure({"~/work": ["!/*", "/a/b", "/c", "!/c/d", "/c/d/e", "!/a"]})
@@ -86,7 +84,7 @@ def test_later_rule_closes_what_earlier_opened(pair):
     assert sorted(a.ctl("list", "work").splitlines()) == ["c/", "c/d/", "c/d/e/", "c/d/e/f", "c/f"]
 
 
-@RUST
+@EACH
 def test_check_shows_what_changes(pair):
     a = pair.a
     write(a.dir / "keep", "1")
@@ -98,13 +96,13 @@ def test_check_shows_what_changes(pair):
     draft = a.conf.rename(a.home / "draft")
     a.conf.write_text(active)
     env = {**os.environ, "HOME": str(a.home)}
-    r = subprocess.run([BIN["rust"], "-n", "aaa", "-c", draft, "check"], env=env, capture_output=True, text=True)
+    r = subprocess.run([*a.cmd, "-c", draft, "check"], env=env, capture_output=True, text=True)
     assert r.stdout.splitlines() == [
         "~/work", "    - logs/  (files: 1, MB: 1)", "~/more  new", "    + f",
         "What stops syncing stays on both machines."]
 
 
-@RUST
+@EACH
 def test_hash_and_other_signs_in_names(pair):
     a = pair.a
     a.configure({"~/work": ["# примечание", "!/*", r"\#1  # и ещё", "a#b", "with space", r"c \#2", r"\!d", "[xy]z", "", "/#e"]})
@@ -117,6 +115,7 @@ def test_hash_and_other_signs_in_names(pair):
 HOSTS = "[hosts]\naaa = 1.1.1.1\nbbb = 1.1.1.2\n"
 
 
+@pytest.mark.parametrize("kind", BIN)
 @pytest.mark.parametrize("text, error", [
     ("[hosts]\naaa = x", ":2: expected an IPv4 address, not x"),
     ("[hosts]\naaa = 1.1.1.1\naaa = 1.1.1.2", ":3: duplicate host aaa"),
@@ -128,14 +127,13 @@ HOSTS = "[hosts]\naaa = 1.1.1.1\nbbb = 1.1.1.2\n"
     ("tmp", ":1: line before the first section"),
     (HOSTS + "[~]\n.zshrc", ": [~]: .zshrc is synced anyway; to sync only what is named, start with !/*"),
 ], ids=["address", "host-twice", "host", "section", "rule", "twice", "ignore", "no-section", "no-op"])
-def test_config_errors(tmp_path, text, error):
+def test_config_errors(tmp_path, kind, text, error):
     conf = tmp_path / "config"
     conf.write_text(text)
-    r = subprocess.run([BIN["rust"], "-n", "aaa", "-c", conf, "check"], env={"HOME": str(tmp_path)}, capture_output=True, text=True)
+    r = subprocess.run([BIN[kind], "-n", "aaa", "-c", conf, "check"], env={"HOME": str(tmp_path)}, capture_output=True, text=True)
     assert r.stderr == f"{conf}{error}\n"
 
 
-@RUST
 def test_restarted_peer_is_found_soon(pair):
     a, b = pair.a, pair.b
     # Позвонить может только a: по адресу, который знает b, никого нет.
@@ -145,7 +143,6 @@ def test_restarted_peer_is_found_soon(pair):
     until(lambda: a.settled() and b.settled(), "соединились", timeout=10)
 
 
-@RUST
 def test_both_call_at_once(pair):
     for _ in range(10):
         pair.a.start(), pair.b.start()

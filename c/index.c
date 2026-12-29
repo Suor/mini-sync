@@ -209,12 +209,11 @@ void set_seen(u64 of, u64 seq) {
 }
 
 // При других папках или правилах индекс пира нужен заново: пропущенное раньше не хранится.
-bool set_rules_hash(u64 h) {
-    if (h == rules_hash) return false;
+void set_rules_hash(u64 h) {
+    if (h == rules_hash) return;
     rules_hash = h;
     log_pair('H', epoch, h);
     set_seen(0, 0);
-    return true;
 }
 
 void save(void) {

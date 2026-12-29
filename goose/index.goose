@@ -229,12 +229,11 @@ fn set_seen(of: u64, seq: u64) {
 }
 
 // При других папках или правилах индекс пира нужен заново: пропущенное раньше не хранится.
-fn set_rules_hash(h: u64) -> bool {
-    if h == rules_hash { return false; }
+fn set_rules_hash(h: u64) {
+    if h == rules_hash { return; }
     rules_hash = h;
     log_head();
     set_seen(0, 0);
-    return true;
 }
 
 fn save() {

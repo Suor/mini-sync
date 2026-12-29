@@ -65,7 +65,7 @@ static void settle_version(u32 id, const u32 *ver) {
 }
 
 bool fits(const char *p, size_t len) {
-    if (!len || len >= PATH || is_internal(p, len) || memchr(p, 0, len)) return false;
+    if (!len || len >= PATH || memchr(p, 0, len)) return false;
     for (const char *end = p + len;; p++) {
         const char *slash = memchr(p, '/', end - p);
         size_t n = (slash ? slash : end) - p;
@@ -101,8 +101,7 @@ static void gone_add(u32 id) {
 static void finish(Need *d);
 
 void receive(const Rec *rec, u32 root) {
-    Rules r = folders[root].rules;
-    if (!fits(rec->path, rec->path_len) || ignored(r, first_deep(r, rec->path, rec->path_len))) return;
+    if (!fits(rec->path, rec->path_len) || gate(&folders[root].rules, rec->path, rec->path_len, rec->m.kind == K_DIR) == SHUT) return;
     bool dead = rec->state == DEAD;
     u32 id = intern_path(root, rec->path, rec->path_len);
     Entry *e = &ents[id];
@@ -246,7 +245,8 @@ static i64 archive(u32 id, int dir, const char *tmp, const char *now) {
     path_of(id, path);
     snprintf(mid, sizeof mid, "~%s", now);
     tagged(rel, sizeof rel, path, mid);
-    if (snprintf(to, sizeof to, "%s/%s/%s", cfg.versions, folders[root_of(id)].name, rel) >= (int)sizeof to) return -ENAMETOOLONG;
+    const char *folder = folders[root_of(id)].name;
+    if (snprintf(to, sizeof to, "%s/%s/%s", versions_dir, folder + strspn(folder, "/"), rel) >= (int)sizeof to) return -ENAMETOOLONG;
     i64 r = R(renameat(dir, tmp, AT_FDCWD, to));
     if (r != -ENOENT) return r;
     make_parents(to);

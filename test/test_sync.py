@@ -117,7 +117,7 @@ def test_unseen_local_edit_survives(pair):
     (b / "noise").write_bytes(b"")
     pair.sync(lambda: len(names(pair.a)) == 3)
     assert (a / "f").read_bytes() == b"theirs"
-    assert sorted(p.read_bytes() for p in a.iterdir() if p.is_file() and p.name not in pair.a.own) == [b"", b"mine", b"theirs"]
+    assert sorted(p.read_bytes() for p in a.iterdir() if p.is_file()) == [b"", b"mine", b"theirs"]
 
 
 def test_same_edit_is_not_conflict(pair):
@@ -178,23 +178,20 @@ def test_delta(pair):
 def test_rules(pair):
     a, b = pair.a.dir, pair.b.dir
     for n in (pair.a, pair.b):
-        n.rules(["!tmp", "!*.pyc", "!/[!adls]*", "!/deep/keep/*", "/deep/keep/this", "!/logs/**/*.log"],
-                "#include .shared\n/logs/**/*.log\n!/deep/keep/this\n/deep/keep/*\n/[!adls]*\n")
-        if n.own:
-            (n.dir / ".shared").write_text("// общее\n/.shared\ntmp\n*.pyc\n")
+        n.configure({"~/work": ["!tmp", "!*.pyc", "!/[!adls]*", "!/deep/keep/*", "/deep/keep/this", "!/logs/**/*.log"]})
     for p in ("a/tmp/x", "a/b.pyc", "a/ok", "logs/x/2.log", "deep/keep/this/f", "deep/keep/that", "zzz"):
         write(a / p, b"1")
     pair.a.start(), pair.b.start()
     until(lambda: all(n.settled() for n in (pair.a, pair.b) * 2))
     want = ["a", "a/ok", "deep", "deep/keep", "deep/keep/this", "deep/keep/this/f", "logs", "logs/x"]
-    assert [n for n in names(pair.b) if n != ".shared"] == want
+    assert names(pair.b) == want
     assert sorted(l.rstrip("/") for l in pair.a.ctl("list", "work").splitlines()) == want
 
 
 def test_deleted_dir_with_ignored_leftovers(pair):
     a, b = pair.a.dir, pair.b.dir
     for n in (pair.a, pair.b):
-        n.rules(["!*.pyc"], "*.pyc\n")
+        n.configure({"~/work": ["!*.pyc"]})
     write(a / "d/sub/f", b"1")
     write(a / "keep", b"")
     pair.start()
@@ -233,16 +230,6 @@ def test_emptied_folder_stops(pair):
     until(lambda: "stopped" in pair.a.ctl("status"))
     until(lambda: pair.b.settled())
     assert names(pair.b) == ["f"]
-
-
-@pytest.mark.parametrize("pair", [("goose", "goose"), ("c", "c")], indirect=True, ids="-".join)
-def test_no_rules_stops_folder(pair):
-    write(pair.a.dir / "secret", b"1")
-    os.remove(pair.a.dir / ".stignore")
-    pair.a.start(), pair.b.start()
-    until(lambda: pair.a.settled() and pair.b.settled())
-    assert [l.split()[1] for l in pair.a.ctl("status").splitlines() if l.startswith("work")] == ["stopped"]
-    assert names(pair.b) == []
 
 
 def test_failed_write_is_retried(pair):

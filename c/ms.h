@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,7 +28,7 @@ typedef int64_t i64;
 #define R(x) ({ i64 r_ = (x); r_ < 0 ? -(i64)errno : r_; })
 
 // Свои причины идут за пределами errno.
-enum { E_CHANGED = -1001, E_STOPPED = -1002, E_PEER = -1003, E_WAIT = -1004, E_NAME = -1005, E_TORN = -1006, E_CLOSED = -1007, E_WRONG = -1008 };
+enum { E_CHANGED = -1001, E_STOPPED = -1002, E_PEER = -1003, E_WAIT = -1004, E_NAME = -1005, E_TORN = -1006, E_CLOSED = -1007, E_WRONG = -1008, E_CONFIG = -1009 };
 
 // ---- sys.c ----
 
@@ -86,14 +87,35 @@ static inline void put_text(Buf *b, const char *s, size_t n) { put16(b, n); put(
 
 // ---- rules.c ----
 
-typedef struct { u32 lo, n; } Rules;
-extern Buf rule_src;
-void drop_rules(void);
-bool load_rules(const char *root, Rules *r, char *err, size_t size);
-bool ignored(Rules r, u32 first);
-u32 first_rule(Rules r, const char *path, size_t len, u32 above);
-u32 first_deep(Rules r, const char *path, size_t len);
-bool can_reenter(Rules r, const char *path, size_t len, u32 first);
+typedef struct { bool open, dir; u8 at; u32 depth, len; char *text; } Pat;
+// apart — пути, закрытые безусловно: другие папки и своё состояние.
+typedef struct { Pat *pats; const char **apart; u32 n, napart; } Rules;
+// Меньшее — каталог закрыт, но в глубину ведёт правило не раньше этого по счёту.
+typedef u32 Gate;
+#define OPEN NIL
+#define SHUT (NIL - 1)
+bool parse_pat(const char *p, size_t len, Pat *out);
+u64 sum_rules(const Rules *r, u64 sum);
+Gate step(const Rules *r, Gate up, const char *path, size_t len, bool dir);
+Gate gate(const Rules *r, const char *path, size_t len, bool dir);
+
+// ---- config.c ----
+
+// name — путь от домашнего каталога, у самого домашнего пуст: по нему папку узнают обе стороны.
+typedef struct { char *name, *root; Rules rules; bool stopped; char err[512]; } Folder;
+typedef struct { char *name, *peer; struct sockaddr_in addr, peer_addr; Folder *folders; u32 nfolders; u64 hash; } Config;
+extern const char *home;
+extern char state_dir[PATH], versions_dir[PATH];
+void init_dirs(void);
+const char *show(const char *name);
+const char *below(const char *dir, const char *path);
+bool draft_config(const char *file, const char *me, Config *c, Buf *err);
+bool current_config(const char *me, Config *c, Buf *err);
+bool load_config(const char *file, const char *me, Config *c, Buf *err);
+
+// ---- check.c ----
+
+void check(const Config *old, const Config *new);
 
 // ---- index.c ----
 
@@ -140,15 +162,13 @@ Rec get_rec(Cur *c);
 void open_journal(const char *path);
 void log_entry(u32 id);
 void set_seen(u64 of, u64 seq);
-bool set_rules_hash(u64 h);
+void set_rules_hash(u64 h);
 void save(void);
 void compact(u64 acked);
 bool bloated(void);
 
 // ---- scan.c ----
 
-typedef struct { char *name, *root; Rules rules; u64 hash; bool stopped; char err[512]; } Folder;
-typedef struct { char *name, *peer, *state, *versions; bool listen; u32 ip, from; u16 port; } Config;
 extern Config cfg;
 extern Folder *folders;
 extern u32 nfolders;
@@ -160,7 +180,6 @@ extern u32 *changed; // записи, изменённые после перво
 extern size_t changed_head, nchanged;
 void init_scan(void);
 bool is_temp(const char *name, size_t len);
-bool is_internal(const char *name, size_t len);
 void bump(u32 id);
 void announce(u32 id);
 void mark_dirty(u32 id);
@@ -168,7 +187,6 @@ bool in_git(u32 id);
 void read_events(void);
 void flush_quick(void);
 void flush_dirty(void);
-bool reload_rules(void);
 void scan_all(void);
 int parent_dir(u32 id, bool create);
 void drop_dir(void);
@@ -213,7 +231,7 @@ void on_content(u32 id, u32 v0, u32 v1, const u8 *p, size_t len);
 enum { HELLO = 1, ENTRIES, SYNCED, REQUEST, DATA, END, CONTENT };
 typedef struct {
     int fd;
-    bool connected, full, has_synced;
+    bool connected, incoming, full, has_synced;
     // Первый проход по индексу: следующая запись; потом шлётся changed.
     u32 cursor, end;
     u64 epoch, acked, synced;

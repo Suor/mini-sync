@@ -5,6 +5,7 @@ import dictionary;
 import sys;
 import bytes;
 import rules;
+import config;
 import index;
 import scan;
 
@@ -105,15 +106,14 @@ fn settle_version(id: u32, ver: u32[2]) {
 }
 
 fn fits(p: const u8[:]) -> bool {
-    if p.len == 0 || p.len >= 4096 || is_internal(p) || contains(p, 0) { return false; }
+    if p.len == 0 || p.len >= 4096 || contains(p, 0) { return false; }
     var ok = true;
     each_split(p, '/') { if it.len == 0 || it.len > 255 || it == "." || it == ".." || is_temp(it) { ok = false; } };
     return ok;
 }
 
 fn receive(rec: Rec, root: u32) {
-    let r .= folders[root].rules;
-    if !fits(rec.path) || r.ignored(r.first_deep(rec.path)) { return; }
+    if !fits(rec.path) || gate(folders[root].rules, rec.path, rec.m.kind == DIR) == SHUT { return; }
     let dead = rec.state == DEAD;
     let id = intern_path(root, rec.path);
     let e .= ents[id];
@@ -245,7 +245,7 @@ fn make_dirs(p: const u8[:]) {
 
 fn archive(id: u32, dir: i32, tmp: const u8[:], now: const u8[:]) -> i64 {
     let rel = tagged(path_of(id), str("~", now));
-    let to = str(cfg.versions, "/", folders[root_of(id)].name, "/", rel);
+    let to = str(versions_dir, "/", folders[root_of(id)].name, "/", rel);
     let r = ms_rename(dir, tmp, -100, to, 0);
     if r != ENOENT { return r; }
     make_dirs(to);

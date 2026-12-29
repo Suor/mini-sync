@@ -2,7 +2,7 @@
 import std;
 import sys;
 import bytes;
-import rules;
+import config;
 import index;
 import scan;
 import pull;
@@ -25,6 +25,7 @@ const PROTOCOL = "mini-sync 2";
 struct Peer {
     fd: i32 = -1,
     connected: bool = false,
+    incoming: bool = false,
     epoch: u64 = 0,
     // Первый проход по индексу: следующая запись; потом шлётся changed.
     cursor: i64 = 0,

@@ -1,6 +1,6 @@
 // mini-sync: один поток, poll на события ФС, пира и управляющий сокет.
 #include "ms.h"
-#include <arpa/inet.h>
+#include <libgen.h>
 #include <poll.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
@@ -17,10 +17,15 @@
 #define RESCAN 3600000
 #define CLEANUP 86400000
 
+static char **self;
+static const char *file;
+static Buf config_err;
+
 static void put_status(Buf *out) {
     u32 watches = 0;
     for (u32 i = 0; i < nwds; i++) watches += wds[i] != NIL;
     print(out, "peer=%s watches=%u pending=%u\n", !greeted ? "offline" : all_sent() ? "online" : "syncing", watches, ndirty);
+    if (config_err.len) print(out, "    previous config stays in force: %s\n", (char *)config_err.p);
     if (watch_err) print(out, "    inotify: %s\n", strerror(-watch_err));
     struct { u32 files, need, errors, conflicts; } rows[nfolders];
     memset(rows, 0, sizeof rows);
@@ -40,7 +45,7 @@ static void put_status(Buf *out) {
     }
     char path[PATH];
     for (u32 f = 0; f < nfolders; f++) {
-        print(out, "%-18s %-10s files=%-7u need=%-5u errors=%u", folders[f].name, folders[f].stopped ? "stopped" : "ok", rows[f].files, rows[f].need, rows[f].errors);
+        print(out, "%-32s %-10s files=%-7u need=%-5u errors=%u", show(folders[f].name), folders[f].stopped ? "stopped" : "ok", rows[f].files, rows[f].need, rows[f].errors);
         if (rows[f].conflicts) print(out, "  conflicts=%u ⚠ RESOLVE", rows[f].conflicts);
         print(out, "\n");
         if (folders[f].stopped) print(out, "    %s\n", folders[f].err);
@@ -136,97 +141,44 @@ static void clean_versions(const char *dir) {
     free(list);
 }
 
-// Относительный путь — от $HOME.
-static char *full_path(const char *s) {
-    char out[2 * PATH];
-    if (!strncmp(s, "~/", 2)) s += 2;
-    snprintf(out, sizeof out, "%s%s%s", *s == '/' ? "" : getenv("HOME"), *s == '/' ? "" : "/", s);
-    return strdup(out);
-}
-
-// Следующая строка «ключ значение»; пустые и комментарии пропускает.
-static bool next_setting(char **text, char **key, char **val) {
-    for (char *line; (line = strsep(text, "\n"));) {
-        line += strspn(line, " \t\r");
-        size_t len = strlen(line);
-        while (len && strchr(" \t\r", line[len - 1])) line[--len] = 0;
-        if (!len || *line == '#') continue;
-        *key = line;
-        *val = line + strcspn(line, " \t");
-        if (**val) *(*val)++ = 0;
-        *val += strspn(*val, " \t");
-        return true;
+// Начинает заново с новой настройкой; негодная не меняет ничего.
+static void reload(void) {
+    Config new;
+    Buf err = { 0 };
+    if (draft_config(file, cfg.name, &new, &err) && new.hash != cfg.hash) {
+        disconnect(E_CONFIG, true);
+        save();
+        execvp(*self, self);
+        die("restart: %m");
     }
-    return false;
-}
-
-static char *read_text(const char *path) {
-    Buf b = { 0 };
-    if (!read_file(path, &b)) die("%s: cannot read", path);
-    put8(&b, 0);
-    return (char *)b.p;
-}
-
-static bool parse_addr(char *val, u32 *ip, u16 *port) {
-    char *host = strsep(&val, ":"), *end;
-    long n = val && *val ? strtol(val, &end, 10) : 0;
-    *port = n;
-    return n > 0 && n < 65536 && !*end && inet_pton(AF_INET, host, ip) == 1;
-}
-
-static void load_config(const char *file) {
-    bool connect = false;
-    folders = calloc(1 << 16, sizeof *folders);
-    for (char *text = read_text(file), *key, *val; next_setting(&text, &key, &val);) {
-        bool ok = true;
-        if (!strcmp(key, "name")) cfg.name = val;
-        else if (!strcmp(key, "peer")) cfg.peer = val;
-        else if (!strcmp(key, "listen")) ok = !connect && (cfg.listen = parse_addr(val, &cfg.ip, &cfg.port));
-        else if (!strcmp(key, "connect")) ok = !cfg.listen && (connect = parse_addr(val, &cfg.ip, &cfg.port));
-        else if (!strcmp(key, "from")) ok = inet_pton(AF_INET, val, &cfg.from) == 1;
-        else if (!strcmp(key, "state")) cfg.state = full_path(val);
-        else if (!strcmp(key, "versions")) cfg.versions = full_path(val);
-        else if (!strcmp(key, "folders")) {
-            for (char *list = read_text(full_path(val)), *name, *rel; next_setting(&list, &name, &rel);) {
-                if (nfolders == 1 << 16) die("too many folders");
-                char *path = full_path(rel), *real = realpath(path, 0);
-                folders[nfolders++] = (Folder){ .name = name, .root = real ? real : path };
-            }
-        } else ok = false;
-        if (!ok) die("%s: %s %s", file, key, val);
-    }
-    if (!cfg.name || !cfg.peer || !*cfg.name || !*cfg.peer || !strcmp(cfg.name, cfg.peer) || !nfolders) die("%s: needs different name and peer, and folders", file);
-    if (cfg.listen == connect || cfg.listen != (cfg.from != 0)) die("%s: needs either listen with from, or connect", file);
-    if (!cfg.state || !cfg.versions) die("%s: needs state and versions", file);
+    if (err.len && (err.len != config_err.len || memcmp(err.p, config_err.p, err.len)))
+        fprintf(stderr, "previous config stays in force: %s\n", (char *)err.p);
+    free_buf(&config_err);
+    config_err = err;
 }
 
 static struct sockaddr_un unix_addr(void) {
     struct sockaddr_un a = { .sun_family = AF_UNIX };
-    if (snprintf(a.sun_path, sizeof a.sun_path, "%s/sock", cfg.state) >= (int)sizeof a.sun_path) die("%s: path is too long for a socket", cfg.state);
+    if (snprintf(a.sun_path, sizeof a.sun_path, "%s/sock", state_dir) >= (int)sizeof a.sun_path) die("%s: path is too long for a socket", state_dir);
     return a;
 }
 
-static void ask_daemon(char **args) {
+static void ask_daemon(const char *cmd, const char *arg) {
     struct sockaddr_un a = unix_addr();
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (connect(fd, (void *)&a, sizeof a) < 0) die("daemon does not respond: %m");
     Buf line = { 0 };
-    for (; *args; args++) print(&line, "%s%s", *args, args[1] ? " " : "\n");
+    print(&line, "%s%s%s\n", cmd, arg ? " " : "", arg ?: "");
     write_all(fd, line.p, line.len);
     char buf[64 << 10];
     for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;) fwrite(buf, 1, n, stdout);
 }
 
-static struct sockaddr_in peer_addr(void) {
-    return (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = htons(cfg.port), .sin_addr.s_addr = cfg.ip };
-}
-
 static void dial(void) {
-    struct sockaddr_in a = peer_addr();
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return;
     tune(fd);
-    if (connect(fd, (void *)&a, sizeof a) < 0 && errno != EINPROGRESS) close(fd);
+    if (connect(fd, (void *)&cfg.peer_addr, sizeof cfg.peer_addr) < 0 && errno != EINPROGRESS) close(fd);
     else peer.fd = fd;
 }
 
@@ -242,7 +194,9 @@ static i64 on_socket(int revents) {
 static void accept_peer(int listener) {
     struct sockaddr_in a;
     for (int fd; (fd = accept4(listener, (void *)&a, &(socklen_t){ sizeof a }, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0;) {
-        if (a.sin_addr.s_addr != cfg.from) {
+        // Встречные вызовы: обе стороны должны оставить один и тот же, звонок старшего по имени.
+        bool crossed = me && peer.connected && !greeted && !peer.incoming;
+        if (a.sin_addr.s_addr != cfg.peer_addr.sin_addr.s_addr || crossed) {
             close(fd);
             continue;
         }
@@ -250,26 +204,51 @@ static void accept_peer(int listener) {
         disconnect(E_CLOSED, true);
         tune(fd);
         peer.fd = fd;
+        peer.incoming = true;
         greet();
     }
 }
 
+static int start_listening(void) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &(int){ 1 }, sizeof(int));
+    if (!bind(fd, (void *)&cfg.addr, sizeof cfg.addr) && !listen(fd, 8)) return fd;
+    close(fd);
+    return -1;
+}
+
+// Следит за каталогом файла настройки; отдельно, потому что он может быть и синхронизируемым.
+static int watch_config(void) {
+    char *path = realpath(file, 0) ?: strdup(file);
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    inotify_add_watch(fd, dirname(path), IN_CLOSE_WRITE | IN_MOVED_TO);
+    free(path);
+    return fd;
+}
+
 static _Noreturn void run(int ctl) {
-    int listener = -1;
-    if (cfg.listen) {
-        struct sockaddr_in a = peer_addr();
-        listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &(int){ 1 }, sizeof(int));
-        if (bind(listener, (void *)&a, sizeof a) < 0 || listen(listener, 8) < 0) die("listen: %m");
-    }
-    reload_rules();
+    int listener = -1, config_ino = watch_config();
+    u64 sum = 0;
+    for (Folder *f = folders; f < folders + nfolders; f++) sum = sum_rules(&f->rules, xxh64(f->name, strlen(f->name), sum));
+    set_rules_hash(sum);
     scan_all();
     i64 now = mono_ms(), tick = now + TICK, next_scan = now + RESCAN, cleanup = now, next_dial = now, next_events = now, pace = EVENTS_FIRST;
+    i64 next_bind = now, config_due = now;
+    // Разные сроки, чтобы встречные вызовы не сталкивались раз за разом.
+    i64 first_redial = me ? 1000 : 2000, redial = first_redial;
     for (;;) {
         now = mono_ms();
+        // Адрес может появиться позже программы: сеть при включении поднимается не сразу.
+        if (listener < 0 && now >= next_bind) {
+            next_bind = now + RECONNECT;
+            listener = start_listening();
+        }
         if (now >= tick) {
             tick = now + TICK;
-            if (reload_rules()) disconnect(E_CLOSED, false);
+            for (Folder *f = folders; f < folders + nfolders; f++) {
+                rescan |= f->stopped;
+                f->stopped = false;
+            }
             retry_failed();
         }
         if (now >= next_scan || rescan) {
@@ -278,14 +257,18 @@ static _Noreturn void run(int ctl) {
         }
         if (now >= cleanup) {
             cleanup = now + CLEANUP;
-            clean_versions(cfg.versions);
+            clean_versions(versions_dir);
+        }
+        if (config_due >= 0 && now >= config_due) {
+            config_due = -1;
+            reload();
         }
         if (nquick) flush_quick();
         if (first_event >= 0 && now >= min(last_event + SETTLE, first_event + SETTLE_MAX)) {
             flush_dirty();
             retry_failed();
         }
-        if (peer.fd < 0 && !cfg.listen && now >= next_dial) {
+        if (peer.fd < 0 && now >= next_dial) {
             next_dial = now + RECONNECT;
             dial();
         }
@@ -300,7 +283,9 @@ static _Noreturn void run(int ctl) {
 
         i64 due = min(min(tick, next_scan), cleanup);
         if (first_event >= 0) due = min(due, min(last_event + SETTLE, first_event + SETTLE_MAX));
-        if (peer.fd < 0 && !cfg.listen) due = min(due, next_dial);
+        if (peer.fd < 0) due = min(due, next_dial);
+        if (listener < 0) due = min(due, next_bind);
+        if (config_due >= 0) due = min(due, config_due);
         bool calm = now >= next_events;
         if (!calm) due = min(due, next_events);
         // Буфер ушёл весь, а слать ещё есть что: сокет об этом не разбудит.
@@ -310,14 +295,20 @@ static _Noreturn void run(int ctl) {
             { ctl, POLLIN, 0 },
             { listener, POLLIN, 0 },
             { peer.fd, !peer.connected ? POLLOUT : queued() ? POLLIN | POLLOUT : POLLIN, 0 },
+            { config_ino, POLLIN, 0 },
         };
-        poll(fds, 4, max(due - mono_ms(), 0));
+        poll(fds, sizeof fds / sizeof *fds, max(due - mono_ms(), 0));
 
         if (fds[0].revents) {
             read_events();
             i64 t = mono_ms();
             pace = t > next_events + EVENTS_EVERY ? EVENTS_FIRST : min(pace * 2, EVENTS_EVERY);
             next_events = t + pace;
+        }
+        if (fds[4].revents) {
+            char buf[PATH];
+            while (read(config_ino, buf, sizeof buf) > 0);
+            config_due = mono_ms() + SETTLE;
         }
         if (fds[1].revents) {
             int fd = accept4(ctl, 0, 0, SOCK_CLOEXEC);
@@ -326,7 +317,9 @@ static _Noreturn void run(int ctl) {
         if (fds[3].revents) {
             i64 e = on_socket(fds[3].revents);
             if (e < 0) {
-                next_dial = mono_ms() + (greeted ? 1000 : RECONNECT);
+                if (greeted || peer.incoming) redial = first_redial;
+                next_dial = mono_ms() + redial;
+                redial = min(redial * 2, RECONNECT);
                 disconnect(e, true);
             }
         }
@@ -340,27 +333,48 @@ static void make_all(const char *dir) {
 }
 
 int main(int argc, char **argv) {
-    char *file = 0;
-    argv++;
-    if (argc > 2 && !strcmp(*argv, "-c")) {
-        file = argv[1];
-        argv += 2;
-    }
-    if (!*argv) {
-        fprintf(stderr, "mini-sync [-c FILE] run | status | list FOLDER | rescan\n");
-        return 2;
-    }
-    load_config(file ? file : full_path(".config/mini-sync.conf"));
-    if (strcmp(*argv, "run")) {
-        ask_daemon(argv);
+    self = argv;
+    init_dirs();
+    char default_file[2 * PATH], host[256] = "";
+    snprintf(default_file, sizeof default_file, "%s/.config/mini-sync/config", home);
+    file = default_file;
+    gethostname(host, sizeof host - 1);
+    host[strcspn(host, ".")] = 0;
+    const char *name = host;
+    for (argv++; argc > 2 && (!strcmp(*argv, "-c") || !strcmp(*argv, "-n")); argv += 2, argc -= 2) *(argv[0][1] == 'c' ? &file : &name) = argv[1];
+    const char *cmd = argc > 1 ? *argv : "";
+    Buf err = { 0 };
+    if (argc == 2 && !strcmp(cmd, "check")) {
+        Config old = { 0 }, new;
+        if (!current_config(name, &old, &err) && err.len || !draft_config(file, name, &new, &err)) die("%s", (char *)err.p);
+        check(&old, &new);
         return 0;
     }
-    make_all(cfg.state);
-    make_all(cfg.versions);
+    if (argc == 2 && (!strcmp(cmd, "status") || !strcmp(cmd, "rescan"))) {
+        ask_daemon(cmd, 0);
+        return 0;
+    }
+    if (argc == 3 && !strcmp(cmd, "list")) {
+        // Оболочка раскрывает `~/` сама.
+        char *folder = argv[1];
+        for (size_t n = strlen(folder); n && folder[n - 1] == '/';) folder[--n] = 0;
+        ask_daemon(cmd, strcmp(folder, home) ? below(home, folder) ?: folder : "");
+        return 0;
+    }
+    if (argc != 2 || strcmp(cmd, "run")) {
+        fprintf(stderr, "mini-sync [-c FILE] [-n HOSTNAME] run | check | status | list FOLDER | rescan\n");
+        return 2;
+    }
+    make_all(state_dir);
+    make_all(versions_dir);
     char lock[2 * PATH], journal[2 * PATH];
-    snprintf(lock, sizeof lock, "%s/lock", cfg.state);
-    snprintf(journal, sizeof journal, "%s/journal", cfg.state);
+    snprintf(lock, sizeof lock, "%s/lock", state_dir);
+    snprintf(journal, sizeof journal, "%s/journal", state_dir);
     if (flock(open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0644), LOCK_EX | LOCK_NB) < 0) die("already running");
+    // О негодном файле скажет `status`: из-за опечатки синхронизация не встаёт.
+    if (!load_config(file, name, &cfg, &err) && !current_config(name, &cfg, &(Buf){ 0 })) die("%s", (char *)err.p);
+    folders = cfg.folders;
+    nfolders = cfg.nfolders;
     struct sockaddr_un a = unix_addr();
     unlink(a.sun_path);
     int ctl = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);

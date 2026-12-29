@@ -1,25 +1,11 @@
-// Правила .stignore: решает первое совпавшее, правило каталога покрывает и содержимое.
+// Правила папки: сначала открыто всё, строка с `!` закрывает, без него открывает, решает последнее совпавшее.
 #include "ms.h"
 
 enum {
     AT_NAME,  // без `/`: сравнивается с именем на любом уровне
     AT_DEPTH, // `/a/b`: только пути этой глубины
     AT_PATH,  // `/a/**/b`: весь путь
-    AT_TAIL,  // `a/b`: весь путь или его хвост
 };
-typedef struct { bool neg; u8 at; u32 depth, text, len; } Pat;
-
-static Pat *pats;
-static u32 npats;
-static Buf pat_text;
-// Текст правил разбираемой папки вместе со включёнными файлами.
-Buf rule_src;
-
-void drop_rules(void) {
-    if (!pats) pats = reserve(sizeof(Pat) << 20);
-    npats = 0;
-    pat_text.len = 0;
-}
 
 // Длина класса `[...]` в начале p, 0 — это не класс.
 static size_t class(const char *p, const char *pe, char ch, bool *hit) {
@@ -38,13 +24,14 @@ static size_t class(const char *p, const char *pe, char ch, bool *hit) {
     return end + 1 - p;
 }
 
-// `*` и `?` не переходят через `/`, `**` переходит.
+// `*` и `?` не переходят через `/`, `**` переходит, а `**/` может не совпасть ни с чем.
 static bool glob(const char *p, const char *pe, const char *s, const char *se) {
     while (p < pe) {
         if (*p == '*') {
             bool deep = p + 1 < pe && p[1] == '*';
             p += deep ? 2 : 1;
             if (p == pe) return deep || !memchr(s, '/', se - s);
+            if (deep && *p == '/' && glob(p + 1, pe, s, se)) return true;
             for (;; s++) {
                 if (glob(p, pe, s, se)) return true;
                 if (s == se || !deep && *s == '/') return false;
@@ -74,103 +61,75 @@ static u32 depth_of(const char *p, size_t len) {
     return n;
 }
 
-static bool add_rule(const char *p, size_t len) {
-    bool neg = *p == '!';
-    p += neg, len -= neg;
-    if (!len || *p == '#' || len > 1 && !memcmp(p, "(?", 2) || memchr(p, '{', len) || p[len - 1] == '/') return false;
-    bool deep = memmem(p, len, "**", 2);
-    u8 at = deep || memchr(p, '/', len) ? AT_TAIL : AT_NAME;
-    if (*p == '/') p++, len--, at = deep ? AT_PATH : AT_DEPTH;
-    if (npats == 1 << 20) return false;
-    pats[npats++] = (Pat){ neg, at, depth_of(p, len), pat_text.len, len };
-    put(&pat_text, p, len);
+bool parse_pat(const char *p, size_t len, Pat *out) {
+    bool open = *p != '!';
+    p += !open, len -= !open;
+    bool dir = len && p[len - 1] == '/';
+    len -= dir;
+    bool root = len && *p == '/', deep = memmem(p, len, "**", 2);
+    p += root, len -= root;
+    // В git скобки буквальны, в Mutagen — перечисление: молча выбрать одно значило бы не закрыть нужное.
+    if (memchr(p, '{', len)) return false;
+    for (const char *s = p, *end = p + len, *e; s; s = e < end ? e + 1 : 0) {
+        e = memchr(s, '/', end - s) ?: end;
+        size_t n = e - s;
+        if (!n || n == 1 && *s == '.' || n == 2 && !memcmp(s, "..", 2) || n != 2 && memmem(s, n, "**", 2)) return false;
+    }
+    u8 at = !root && !memchr(p, '/', len) ? AT_NAME : deep ? AT_PATH : AT_DEPTH;
+    *out = (Pat){ open, dir, at, depth_of(p, len), len, strndup(p, len) };
     return true;
 }
 
-static bool space(char c) { return c == ' ' || c >= '\t' && c <= '\r'; }
-static size_t trim(const char **p, const char *end) {
-    while (*p < end && space(**p)) ++*p;
-    while (end > *p && space(end[-1])) end--;
-    return end - *p;
-}
-
-static bool include(const char *root, const char *name, char *err, size_t size) {
-    char path[2 * PATH];
-    snprintf(path, sizeof path, "%s/%s", root, name);
-    size_t at = rule_src.len;
-    if (!read_file(path, &rule_src)) {
-        snprintf(err, size, "%s: cannot read", name);
-        return false;
+// Может ли совпасть что-то внутри каталога path.
+static bool leads(const Pat *p, const char *path, const char *end) {
+    const char *t = p->text, *te = t + p->len;
+    for (;;) {
+        const char *part = memchr(t, '/', te - t), *name = memchr(path, '/', end - path);
+        if ((part ?: te) - t == 2 && !memcmp(t, "**", 2)) return true;
+        if (!part || !glob(t, part, path, name ?: end)) return false;
+        if (!name) return true;
+        t = part + 1;
+        path = name + 1;
     }
-    const char *p = (char *)rule_src.p + at, *hi = (char *)rule_src.p + rule_src.len;
-    while (p < hi) {
-        const char *end = memchr(p, '\n', hi - p), *line = p;
-        if (!end) end = hi;
-        p = end + 1;
-        size_t len = trim(&line, end);
-        if (!len || len > 1 && !memcmp(line, "//", 2)) continue;
-        if (len > 9 && !memcmp(line, "#include ", 9)) {
-            const char *file = line + 9;
-            char other[PATH];
-            snprintf(other, sizeof other, "%.*s", (int)trim(&file, line + len), file);
-            if (!include(root, other, err, size)) return false;
-        } else if (!add_rule(line, len)) {
-            snprintf(err, size, "%s: unsupported rule: %.*s", name, (int)len, line);
-            return false;
-        }
+}
+
+u64 sum_rules(const Rules *r, u64 sum) {
+    for (Pat *p = r->pats; p < r->pats + r->n; p++) {
+        u8 kind[] = { p->open, p->dir, p->at == AT_NAME };
+        sum = xxh64(p->text, p->len, xxh64(kind, sizeof kind, sum));
     }
-    return true;
+    for (u32 i = 0; i < r->napart; i++) sum = xxh64(r->apart[i], strlen(r->apart[i]), sum);
+    return sum;
 }
 
-bool load_rules(const char *root, Rules *r, char *err, size_t size) {
-    rule_src.len = 0;
-    r->lo = npats;
-    bool ok = include(root, ".stignore", err, size);
-    r->n = npats - r->lo;
-    return ok;
+// Что с path, если с каталогом над ним — up.
+Gate step(const Rules *r, Gate up, const char *path, size_t len, bool dir) {
+    if (up == SHUT) return SHUT;
+    for (u32 i = 0; i < r->napart; i++)
+        if (strlen(r->apart[i]) == len && !memcmp(r->apart[i], path, len)) return SHUT;
+    const char *end = path + len, *slash = memrchr(path, '/', len), *name = slash ? slash + 1 : path;
+    u32 level = depth_of(path, len), from = up == OPEN ? 0 : up, i = r->n;
+    while (i-- > from) {
+        const Pat *p = &r->pats[i];
+        if (p->dir && !dir) continue;
+        // Имя не открывает ничего в закрытом каталоге: ради него пришлось бы обходить все.
+        if (p->at == AT_NAME ? (up != OPEN && p->open || !glob(p->text, p->text + p->len, name, end))
+                             : (p->at == AT_DEPTH && p->depth != level || !glob(p->text, p->text + p->len, path, end))) continue;
+        if (p->open) return OPEN;
+        from = i + 1;
+        up = SHUT;
+        break;
+    }
+    if (up == OPEN) return OPEN;
+    for (i = from; dir && i < r->n; i++)
+        if (r->pats[i].open && r->pats[i].at != AT_NAME && leads(&r->pats[i], path, end)) return from;
+    return SHUT;
 }
 
-bool ignored(Rules r, u32 first) { return first < r.n && !pats[r.lo + first].neg; }
-
-static bool hits(const Pat *p, const char *path, const char *name, const char *end, u32 level) {
-    const char *t = (char *)pat_text.p + p->text, *te = t + p->len;
-    if (p->at == AT_NAME) return glob(t, te, name, end);
-    if (p->at == AT_DEPTH) return p->depth == level && glob(t, te, path, end);
-    if (glob(t, te, path, end)) return true;
-    if (p->at == AT_TAIL)
-        for (const char *s = path; (s = memchr(s, '/', end - s));)
-            if (glob(t, te, ++s, end)) return true;
-    return false;
-}
-
-// Номер первого правила для path; above — ответ для его каталога, у корня r.n.
-u32 first_rule(Rules r, const char *path, size_t len, u32 above) {
-    const char *slash = memrchr(path, '/', len), *name = slash ? slash + 1 : path;
-    u32 level = depth_of(path, len);
-    for (u32 i = 0; i < above; i++)
-        if (hits(&pats[r.lo + i], path, name, path + len, level)) return i;
-    return above;
-}
-
-// first_rule для пути целиком, от корня папки.
-u32 first_deep(Rules r, const char *path, size_t len) {
-    u32 best = r.n;
+// То же от корня папки.
+Gate gate(const Rules *r, const char *path, size_t len, bool dir) {
+    Gate g = OPEN;
     for (size_t i = 1; i <= len; i++)
-        if (i == len || path[i] == '/') best = first_rule(r, path, i, best);
-    return best;
-}
-
-// Может ли внутри игнорируемого каталога найтись то, что вернул `!`.
-bool can_reenter(Rules r, const char *path, size_t len, u32 first) {
-    u32 level = depth_of(path, len);
-    for (u32 i = 0; i < first; i++) {
-        Pat *p = &pats[r.lo + i];
-        if (!p->neg) continue;
-        if (p->at != AT_DEPTH) return true;
-        if (p->depth <= level) continue;
-        const char *t = (char *)pat_text.p + p->text, *cut = t;
-        for (u32 seen = 0; seen < level;) seen += *cut++ == '/';
-        if (glob(t, cut - 1, path, path + len)) return true;
-    }
-    return false;
+        if (i == len || path[i] == '/') g = step(r, g, path, i, dir || i < len);
+    return g;
 }
