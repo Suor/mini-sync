@@ -1371,9 +1371,11 @@ impl Daemon {
             ready.iter().for_each(write_out);
         }
         let fds: Vec<i32> = ready.iter().map(|t| t.file.0).collect();
-        let together = if fds.len() > 2 && fds.len() < TOGETHER_MOST { sys::fsync_all(&fds) } else { None };
+        // После fsync btrfs хранит и новое имя, после syncfs — нет: ветка git обогнала бы уже поставленные объекты.
+        let git = ready.iter().any(|t| self.in_git(self.needs[t.need].id));
+        let together = if !git && fds.len() > 2 && fds.len() < TOGETHER_MOST { sys::fsync_all(&fds) } else { None };
         let failed: Vec<Option<Error>> = together.unwrap_or_else(|| {
-            let all = ready.len() >= SYNCFS_FROM && sys::check(unsafe { libc::syncfs(fds[0]) }).is_ok();
+            let all = (git || ready.len() >= SYNCFS_FROM) && sys::check(unsafe { libc::syncfs(fds[0]) }).is_ok();
             ready.iter().map(|t| if all { None } else { sync(t).err() }).collect()
         });
         for (t, e) in ready.into_iter().zip(failed) {

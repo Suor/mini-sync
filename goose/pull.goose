@@ -608,14 +608,17 @@ fn commit() {
     // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
     var synced: i64[>..] = [];
     var fds: i32[>..] = [];
+    // После fsync btrfs хранит и новое имя, после syncfs — нет: ветка git обогнала бы уже поставленные объекты.
+    var git = false;
     for t in now {
+        git = git || in_git(needs[t.need].id);
         fds.push(t.fd);
         synced.push(0);
         // Иначе fsync ждал бы каждый файл отдельно.
         if now.len > 1 && now.len < TOGETHER_MOST { ms_start_write(t.fd); }
     }
-    let done = now.len > 2 && now.len < TOGETHER_MOST && ms_fsync_all(fds, synced);
-    let all = !done && now.len >= SYNCFS_FROM && ms_syncfs(now[0].fd) == 0;
+    let done = !git && now.len > 2 && now.len < TOGETHER_MOST && ms_fsync_all(fds, synced);
+    let all = !done && (git || now.len >= SYNCFS_FROM) && ms_syncfs(now[0].fd) == 0;
     if !done && !all { for t, i in now { synced[i] = ms_fsync(t.fd); } }
     for t, i in now {
         if needs[t.need].st != READY {

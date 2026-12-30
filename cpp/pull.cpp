@@ -578,15 +578,15 @@ private:
         return false;
     }
 
-    static std::vector<Result<>> sync(std::span<const int> fds) {
+    static std::vector<Result<>> sync(std::span<const int> fds, bool git) {
         const size_t n = fds.size();
         if (n > 1 && n < TOGETHER_MOST) {
             // Иначе fsync ждал бы каждый файл отдельно.
             for (int fd : fds) sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE);
-            if (n > 2)
+            if (!git && n > 2)
                 if (auto all = fsync_all(fds); !all.empty()) return all;
         }
-        if (n >= SYNCFS_FROM && !syncfs(fds[0])) return std::vector<Result<>>(n);
+        if ((git || n >= SYNCFS_FROM) && !syncfs(fds[0])) return std::vector<Result<>>(n);
         return fds | std::views::transform([](int fd) { return done(fsync(fd)); }) | std::ranges::to<std::vector>();
     }
 
@@ -605,7 +605,9 @@ private:
         // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
         const std::span batch(ready.begin(), later.begin());
         if (batch.empty()) return;
-        const auto synced = sync(batch | std::views::transform([](const Temp &t) { return int(t.fd); }) | std::ranges::to<std::vector>());
+        // После fsync btrfs хранит и новое имя, после syncfs — нет: ветка git обогнала бы уже поставленные объекты.
+        const bool git = std::ranges::any_of(batch, [&](const Temp &t) { return scan.in_git(needs[t.need].id); });
+        const auto synced = sync(batch | std::views::transform([](const Temp &t) { return int(t.fd); }) | std::ranges::to<std::vector>(), git);
         for (const auto [t, r] : std::views::zip(batch, synced)) {
             Need &d = needs[t.need];
             if (d.stage != Stage::ready || !r) {

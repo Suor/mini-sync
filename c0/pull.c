@@ -580,12 +580,15 @@ static void commit(void) {
     // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
     i64 synced[n + 1];
     int fds[n + 1];
+    // После fsync btrfs хранит и новое имя, после syncfs — нет: ветка git обогнала бы уже поставленные объекты.
+    bool git = false;
     for (u32 i = 0; i < n; i++) {
         fds[i] = ready[i].fd;
+        git = git || in_git(needs[ready[i].need].id);
         // Иначе fsync ждал бы каждый файл отдельно.
         if (n > 1 && n < TOGETHER_MOST) sync_file_range(fds[i], 0, 0, SYNC_FILE_RANGE_WRITE);
     }
-    bool done = n > 2 && n < TOGETHER_MOST && fsync_all(fds, synced, n), all = !done && n >= SYNCFS_FROM && !syncfs(fds[0]);
+    bool done = !git && n > 2 && n < TOGETHER_MOST && fsync_all(fds, synced, n), all = !done && (git || n >= SYNCFS_FROM) && !syncfs(fds[0]);
     for (u32 i = 0; i < n && !done; i++) synced[i] = all ? 0 : R(fsync(fds[i]));
     for (u32 i = 0; i < n; i++) {
         Need *d = &needs[ready[i].need];

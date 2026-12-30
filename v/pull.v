@@ -859,9 +859,11 @@ fn (mut a App) commit() {
 			sys_start_write(fd)
 		}
 	}
+	// После fsync btrfs хранит и новое имя, после syncfs — нет: ветка git обогнала бы уже поставленные объекты.
+	git := now.any(a.in_git(a.need(it.need).id))
 	mut synced := []i64{len: now.len}
-	together := now.len > 2 && now.len < together_most && sys_fsync_all(fds, mut synced)
-	all := !together && now.len >= syncfs_from && sys_syncfs(now[0].fd) == 0
+	together := !git && now.len > 2 && now.len < together_most && sys_fsync_all(fds, mut synced)
+	all := !together && (git || now.len >= syncfs_from) && sys_syncfs(now[0].fd) == 0
 	if !together && !all {
 		for i, fd in fds {
 			synced[i] = sys_fsync(fd)

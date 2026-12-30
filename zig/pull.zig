@@ -599,12 +599,12 @@ fn used(id: u32, first: usize) bool {
     return false;
 }
 
-fn syncAll(fds: []const Fd, synced: []sys.Errno!void) void {
+fn syncAll(fds: []const Fd, synced: []sys.Errno!void, git: bool) void {
     const together = fds.len < together_most;
     // Иначе fsync ждал бы каждый файл отдельно.
     if (fds.len > 1 and together) for (fds) |fd| sys.startWriting(fd);
-    if (fds.len > 2 and together and sys.fsyncAll(fds, synced)) return;
-    if (fds.len >= syncfs_from) {
+    if (!git and fds.len > 2 and together and sys.fsyncAll(fds, synced)) return;
+    if (git or fds.len >= syncfs_from) {
         if (sys.done(linux.syncfs(fds[0]))) return @memset(synced, {}) else |_| {}
     }
     for (fds, synced) |fd, *result| result.* = sys.done(linux.fsync(fd));
@@ -622,12 +622,15 @@ fn commit() void {
     var synced: [2 * batch]sys.Errno!void = undefined;
     var n: usize = 0;
     var left: usize = 0;
+    // После fsync btrfs хранит и новое имя, после syncfs — нет: ветка git обогнала бы уже поставленные объекты.
+    var git = false;
     ready_bytes = 0;
     for (ready.items) |t| {
         const d = &needs.items[t.need];
         if (!used(d.id, first) and (t.need < first or !scan.inGit(d.id))) {
             now[n] = t;
             fds[n] = t.fd;
+            git = git or scan.inGit(d.id);
             n += 1;
         } else {
             ready.items[left] = t;
@@ -637,7 +640,7 @@ fn commit() void {
     }
     ready.items.len = left;
     // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
-    syncAll(fds[0..n], synced[0..n]);
+    syncAll(fds[0..n], synced[0..n], git);
     for (now[0..n], synced[0..n]) |t, result| {
         const d = &needs.items[t.need];
         if (d.st != .ready) {

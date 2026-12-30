@@ -52,6 +52,7 @@ ready: resb 2 * BATCH_MOST * Temp_size
 rest: resb 2 * BATCH_MOST * Temp_size
 synced: resq 2 * BATCH_MOST
 pushed: resb 1                  ; пришло без запроса, большой файл впереди него не задержит
+git_too: resb 1                 ; в пачке есть файлы git
 
 section .text
 
@@ -1733,6 +1734,7 @@ proc commit, rbx, r12, r13, r14, r15
     xor r13d, r13d              ; r13 — сколько ставим
     xor r14d, r14d              ; r14 — сколько ждёт дальше
     mov qword [ready_bytes], 0
+    mov byte [git_too], 0
 .ready:
     cmp rbx, [nready]
     jae .sync
@@ -1749,6 +1751,9 @@ proc commit, rbx, r12, r13, r14, r15
     test eax, eax
     jnz .later
 .now:
+    mov edi, [r15 + Need.id]
+    call in_git
+    or [git_too], al
     mov rax, [ready + rbx * Temp_size]
     mov [ready + r13 * Temp_size], rax
     inc r13
@@ -1767,6 +1772,9 @@ proc commit, rbx, r12, r13, r14, r15
 .sync:
     lea rdx, [r13 * 8]
     invoke fill, &synced, 0, rdx
+    ; После fsync btrfs хранит и новое имя, после syncfs — нет: ветка git обогнала бы уже поставленные объекты.
+    cmp byte [git_too], 0
+    jne .whole
     cmp r13, TOGETHER_MOST
     jae .whole
     cmp r13, TOGETHER_FROM
