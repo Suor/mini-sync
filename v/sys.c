@@ -120,13 +120,14 @@ static int64_t ms_pwrite(int32_t fd, S(b), int64_t off) {
 }
 static int64_t ms_write(int32_t fd, S(b)) {
     for (int64_t n = 0; n < b_len;) {
-        ssize_t r = write(fd, b + n, b_len - n);
+        ssize_t r = TEMP_FAILURE_RETRY(write(fd, b + n, b_len - n));
         if (r < 0) return -errno;
         n += r;
     }
     return 0;
 }
-static int64_t ms_read(int32_t fd, OUT(b)) { return R(read(fd, b, b_len)); }
+// Ожидание сокета прерывает и ядро: сном ноутбука, закрытием io_uring.
+static int64_t ms_read(int32_t fd, OUT(b)) { return R(TEMP_FAILURE_RETRY(read(fd, b, b_len))); }
 // Копирует начало src в dst силами ядра; на btrfs — общими экстентами.
 static int64_t ms_copy(int32_t src, int32_t dst, int64_t len) {
     while (len > 0) {

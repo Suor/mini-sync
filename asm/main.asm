@@ -278,6 +278,9 @@ proc control, rbx, r12, r13
     sub rdx, r12
     jz .parse
     sys read, rbx, &%$line + r12, rdx
+    ; Ожидание сокета прерывает и ядро: сном ноутбука, закрытием io_uring.
+    cmp rax, -EINTR
+    je .read
     test rax, rax
     jle .parse
     add r12, rax

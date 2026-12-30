@@ -1,8 +1,10 @@
 """Один настоящий демон против пира, который отвечает в нужный тесту момент."""
 import os
+import signal
 import socket
 import struct
 import time
+from pathlib import Path
 
 import pytest
 
@@ -284,3 +286,19 @@ def test_client_that_leaves_early(node):
         s.connect(str(node.state / "sock"))
         s.sendall(b"list work\n")
     until(lambda: node.ctl("status"), "ответ")
+
+
+def test_interrupted_command(node):
+    node.start()
+    pid = node.proc.pid
+    state = lambda: Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    before = len(os.listdir(f"/proc/{pid}/fd"))
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(str(node.state / "sock"))
+        until(lambda: len(os.listdir(f"/proc/{pid}/fd")) > before and state() == "S", "чтение команды")
+        # Ожидание с тайм-аутом такая остановка обрывает с EINTR.
+        node.proc.send_signal(signal.SIGSTOP)
+        until(lambda: state() == "T")
+        node.proc.send_signal(signal.SIGCONT)
+        s.sendall(b"status\n")
+        assert s.recv(5) == b"peer="

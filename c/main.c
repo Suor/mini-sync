@@ -72,7 +72,8 @@ static void control(int fd) {
     char line[1024] = "";
     size_t len = 0;
     ssize_t n;
-    while (!strchr(line, '\n') && len < sizeof line - 1 && (n = read(fd, line + len, sizeof line - 1 - len)) > 0) line[len += n] = 0;
+    // Ожидание сокета прерывает и ядро: сном ноутбука, закрытием io_uring.
+    while (!strchr(line, '\n') && len < sizeof line - 1 && (n = TEMP_FAILURE_RETRY(read(fd, line + len, sizeof line - 1 - len))) > 0) line[len += n] = 0;
     line[strcspn(line, "\n")] = 0;
     char *arg = line, *cmd = strsep(&arg, " ");
     Buf out = { 0 };

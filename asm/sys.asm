@@ -595,6 +595,8 @@ proc write_all, rbx, r12, r13
     test r13, r13
     jz .done
     sys write, rbx, r12, r13
+    cmp rax, -EINTR
+    je .next
     test rax, rax
     js .failed
     add r12, rax

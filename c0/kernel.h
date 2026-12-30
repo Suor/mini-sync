@@ -38,8 +38,10 @@ static inline long result(long r) {
 #define CALL6(n, a, b, c, d, e, f, ...) result(syscall6(__NR_##n, A(a), A(b), A(c), A(d), A(e), A(f)))
 #define CALL(n, ...) CALL6(n, __VA_ARGS__, 0, 0, 0, 0, 0, 0)
 
-static inline ssize_t read(int fd, void *p, size_t n) { return CALL(read, fd, p, n); }
-static inline ssize_t write(int fd, const void *p, size_t n) { return CALL(write, fd, p, n); }
+// Ожидание сокета прерывает и ядро: сном ноутбука, закрытием io_uring.
+#define RETRY(call) ({ long r; do r = call; while (r < 0 && errno == EINTR); r; })
+static inline ssize_t read(int fd, void *p, size_t n) { return RETRY(CALL(read, fd, p, n)); }
+static inline ssize_t write(int fd, const void *p, size_t n) { return RETRY(CALL(write, fd, p, n)); }
 static inline ssize_t pread(int fd, void *p, size_t n, long off) { return CALL(pread64, fd, p, n, off); }
 static inline ssize_t pwrite(int fd, const void *p, size_t n, long off) { return CALL(pwrite64, fd, p, n, off); }
 static inline int openat(int dir, const char *name, int flags, int mode) { return CALL(openat, dir, name, flags, mode); }

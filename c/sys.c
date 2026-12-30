@@ -189,7 +189,7 @@ int pwrite_all(int fd, const void *p, size_t n, i64 off) {
 }
 int write_all(int fd, const void *p, size_t n) {
     for (size_t at = 0; at < n;) {
-        ssize_t r = write(fd, (const u8 *)p + at, n - at);
+        ssize_t r = TEMP_FAILURE_RETRY(write(fd, (const u8 *)p + at, n - at));
         if (r < 0) return -errno;
         at += r;
     }
