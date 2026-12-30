@@ -60,7 +60,7 @@ fn (mut a App) put_status(mut out []u8) {
 			watches++
 		}
 	}
-	quiet := a.peer.has_synced && a.peer.cursor >= a.peer.end && a.changed.len == 0
+	quiet := a.peer.has_synced && a.changed.len == 0
 		&& a.outb.len == 0
 	put(mut out, 'peer=')
 	put(mut out, if !a.greeted {

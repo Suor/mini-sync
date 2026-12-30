@@ -27,7 +27,7 @@ ndirty: resq 1
 quick: resq 1                   ; файлы, дописанные до конца: уходят без паузы
 nquick: resq 1
 last_event: resq 1
-changed: resq 1                 ; записи, изменённые после первого прохода; шлются по порядку
+changed: resq 1                 ; что объявить пиру, по порядку
 changed_head: resq 1
 nchanged: resq 1
 subs: resq 1                    ; подкаталоги; у каждого уровня рекурсии свой хвост
@@ -124,7 +124,8 @@ announce:
     je .log
     mov rax, [changed]
     mov rcx, [nchanged]
-    mov [rax + rcx * 4], edi
+    mov edi, edi
+    mov [rax + rcx * 8], rdi
     inc qword [nchanged]
 .log:
     jmp log_entry

@@ -60,6 +60,21 @@ class Peer:
     def synced(self):
         self.send(SYNCED, struct.pack("<Q", 1))
 
+    def files(self):
+        """Файлы из следующего ENTRIES по порядку."""
+        body, at, out = self.next(ENTRIES)[1], 0, []
+        while at < len(body):
+            kind = body[at + 3]
+            at += struct.calcsize("<HBBHQqIIQ")
+            path, target = [], []
+            for s in path, target:
+                n, = struct.unpack_from("<H", body, at)
+                s.append(body[at + 2:at + 2 + n])
+                at += 2 + n
+            if kind == FILE:
+                out += path
+        return out
+
     def content(self, path, ver, body):
         self.send(CONTENT, struct.pack("<HII", 0, 0, ver) + text(path) + body)
 
@@ -81,6 +96,22 @@ def node(tmp_path, request):
     yield n
     if n.proc:
         n.stop()
+
+
+def test_git_ref_comes_after_its_objects(node):
+    git = node.dir / "repo/.git"
+    git.mkdir(parents=True)
+    (git / "ref").write_bytes(b"0")
+    node.start()
+    p = Peer(node.port)
+    assert p.files() == [b"repo/.git/ref"]
+    p.next(SYNCED)
+    (git / "object").write_bytes(b"1")
+    assert p.files() == [b"repo/.git/object"]
+    (git / "ref").write_bytes(b"1")
+    assert p.files() == [b"repo/.git/ref"]
+    p.sock.close()
+    assert Peer(node.port).files() == [b"repo/.git/object", b"repo/.git/ref"]
 
 
 def test_retry_waits_for_the_old_answer(node):

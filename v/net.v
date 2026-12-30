@@ -26,9 +26,9 @@ mut:
 	connected bool
 	incoming  bool
 	epoch     u64
-	// Первый проход по индексу: следующая запись; потом шлётся changed.
-	cursor     int
-	end        int
+	// Сколько первых в changed легло туда при соединении и последний seq на тот момент.
+	first      int
+	since      u64
 	full       bool
 	acked      u64
 	sent_seq   u64 // номер последнего SYNCED плюс один
@@ -203,10 +203,7 @@ fn (mut a App) on_hello(mut c Cur) i64 {
 	for c.left() > 0 {
 		a.peer_map << folder_named(a.cfg.folders, c.text())
 	}
-	a.peer.cursor = a.cfg.folders.len
-	a.peer.end = a.x.ents.len
-	a.changed.clear()
-	a.changed_head = 0
+	a.queue_index()
 	a.peer.sent_seq = 0
 	a.push_left = push_max
 	a.greeted = true
@@ -348,8 +345,34 @@ fn (mut a App) push(id u32) {
 	}
 }
 
+struct Queued {
+	turn u64
+	id   u32
+}
+
+// Папки, удаления и принятое от пира — по номеру; своё — как менялось, иначе ссылка в .git обгонит свои объекты.
+fn (mut a App) queue_index() {
+	mut queue := []Queued{}
+	for id in u32(a.cfg.folders.len) .. u32(a.x.ents.len) {
+		e := a.x.at(id)
+		if a.peer.full || e.seq > a.peer.acked {
+			ours := e.seq != 0 && e.state == .live && e.kind != .dir
+			queue << Queued{if ours { u64(1) << 63 | e.seq } else { u64(id) }, id}
+		}
+	}
+	queue.sort(a.turn < b.turn)
+	a.changed.clear()
+	a.changed_head = 0
+	for q in queue {
+		a.changed << q.id
+	}
+	unsafe { queue.free() }
+	a.peer.first = a.changed.len
+	a.peer.since = a.x.last_seq
+}
+
 fn (a &App) index_left() bool {
-	return a.peer.cursor < a.peer.end || a.changed_head < a.changed.len
+	return a.changed_head < a.changed.len
 }
 
 // Наполняет исходящий буфер: сначала индекс, затем файлы по запросам.
@@ -358,13 +381,12 @@ fn (mut a App) feed() {
 		a.pushed.clear()
 		at := a.frame(.entries)
 		for a.outb.len - at < 64 << 10 && a.index_left() {
-			first := a.peer.cursor < a.peer.end
-			mut id := u32(a.peer.cursor)
-			if first {
-				a.peer.cursor++
-			} else {
-				id = a.changed[a.changed_head]
-				a.changed_head++
+			id := a.changed[a.changed_head]
+			first := a.changed_head < a.peer.first
+			a.changed_head++
+			// Изменённая уже после соединения стоит в очереди ещё раз, дальше.
+			if first && a.x.at(id).seq > a.peer.since {
+				continue
 			}
 			if !a.feed_entry(id) || (first && a.peer.full) {
 				continue
@@ -389,6 +411,7 @@ fn (mut a App) feed() {
 	if !a.index_left() {
 		a.changed.clear()
 		a.changed_head = 0
+		a.peer.first = 0
 		if a.peer.sent_seq != a.x.last_seq + 1 {
 			a.peer.sent_seq = a.x.last_seq + 1
 			at := a.frame(.synced)

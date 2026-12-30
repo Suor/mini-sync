@@ -451,3 +451,19 @@ def test_journal_tail_lost_with_power(pair):
     pair.b.start()
     pair.sync(lambda: names(pair.a) == ["f", "new"])
     assert (a / "f").read_bytes() == b"3"
+
+
+def test_lost_journal_and_files_come_back(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "from-a", b"a")
+    write(b / "from-b", b"b")
+    pair.start()
+    pair.sync(lambda: names(pair.a) == names(pair.b) == ["from-a", "from-b"])
+    pair.a.stop()
+    (pair.a.state / "journal").unlink()
+    (a / "from-a").unlink()
+    (a / "from-b").unlink()
+    write(a / "new", b"new")
+    pair.a.start()
+    pair.sync(lambda: "new" in names(pair.b))
+    assert names(pair.a) == ["from-a", "from-b", "new"]

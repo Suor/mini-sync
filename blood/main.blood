@@ -35,7 +35,7 @@ struct Sync {
     rescan: bool = false
     starting: bool = true
     greeted: bool = false
-    /// Записи, изменённые после первого прохода; шлются по порядку.
+    /// Что объявить пиру, по порядку.
     changed: Vec<u32> = []
     changed_head: u64 = 0
     /// Общие для всей рекурсии: у каждого уровня свой хвост.

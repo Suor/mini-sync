@@ -35,7 +35,7 @@ fn column(out: u8[>..]&, s: const u8[:], width: i64) {
 fn put_status(out: u8[>..]&) {
     var watches = 0;
     for w in wds { if w != NIL { watches += 1; } }
-    let quiet = peer.has_synced && peer.cursor >= peer.end && changed.len == 0 && outb.len == 0;
+    let quiet = peer.has_synced && changed.len == 0 && outb.len == 0;
     format(out, "peer=", if !greeted { "offline" } else if quiet { "online" } else { "syncing" },
            " watches=", watches, " pending=", dirty.len, "\n");
     if config_err.len > 0 { format(out, "    previous config stays in force: ", config_err, "\n"); }
@@ -314,7 +314,7 @@ fn run(ctl: i32) {
         let calm = now >= next_events;
         if !calm { due = min(due, next_events); }
         // Буфер ушёл весь, а слать ещё есть что: сокет об этом не разбудит.
-        let more = serve_head < serves.len || peer.cursor < peer.end || changed_head < changed.len;
+        let more = serve_head < serves.len || changed_head < changed.len;
         if rescan || greeted && queued() == 0 && more { due = now; }
         let want = if !peer.connected { POLLOUT } else if queued() > 0 { POLLIN | POLLOUT } else { POLLIN };
         var fds: PollFd[5] = [

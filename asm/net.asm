@@ -13,9 +13,9 @@ struc Peer
     .full resb 1                ; пиру нужен весь индекс
     .has_synced resb 1
     resd 1
-    ; Первый проход по индексу: следующая запись; потом шлётся changed.
-    .cursor resq 1
-    .end resq 1
+    ; Сколько первых в changed легло туда при соединении и последний seq на тот момент.
+    .first resq 1
+    .since resq 1
     .epoch resq 1
     .acked resq 1
     .synced resq 1
@@ -87,9 +87,6 @@ queued:
 
 ; Есть ли ещё что слать из индекса. Портит только rax.
 index_left:
-    mov rax, [peer + Peer.cursor]
-    cmp rax, [peer + Peer.end]
-    jb .yes
     mov rax, [changed_head]
     cmp rax, [nchanged]
     jb .yes
@@ -219,10 +216,11 @@ clear_serves:
     ret
 clear_changed:
     mov rsi, [nchanged]
-    shl rsi, 2
+    shl rsi, 3
     invoke release, [changed]
     mov qword [changed_head], 0
     mov qword [nchanged], 0
+    mov qword [peer + Peer.first], 0
     ret
 
 ; disconnect(причина, годится ли ещё принятое)
@@ -287,6 +285,32 @@ proc take_text, rbx, r12
 endproc
 
 ; on_hello(Cur) → 0 или ошибка
+; Папки, удаления и принятое от пира — по номеру; своё — как менялось, иначе ссылка в .git обгонит свои объекты.
+by_turn:
+    mov rax, [rdi]
+    call .turn
+    mov r8, rax
+    mov rax, [rsi]
+    call .turn
+    cmp r8, rax
+    seta al
+    setb cl
+    sub al, cl
+    movsx eax, al
+    ret
+.turn:
+    entry rcx, rax
+    cmp byte [rcx + Entry.state], LIVE
+    jne .by_id
+    cmp byte [rcx + Entry.kind], K_DIR
+    je .by_id
+    cmp qword [rcx + Entry.seq], 0
+    je .by_id
+    mov rax, [rcx + Entry.seq]
+    bts rax, 63
+.by_id:
+    ret
+
 proc on_hello, rbx, r12
     mov rbx, rdi
     invoke take_text, rbx, &protocol
@@ -324,11 +348,31 @@ proc on_hello, rbx, r12
 .mapped:
     cmp byte [rbx + Cur.bad], 0
     jne .torn
-    mov rax, [nfolders]
-    mov [peer + Peer.cursor], rax
-    mov rax, [nents]
-    mov [peer + Peer.end], rax
     call clear_changed
+    mov rdi, [nfolders]
+    mov rsi, [changed]
+    xor ecx, ecx
+.queue:
+    cmp rdi, [nents]
+    jae .queued
+    cmp byte [peer + Peer.full], 0
+    jne .take
+    entry rax, rdi
+    mov rax, [rax + Entry.seq]
+    cmp rax, [peer + Peer.acked]
+    jbe .old
+.take:
+    mov [rsi + rcx * 8], rdi
+    inc rcx
+.old:
+    inc rdi
+    jmp .queue
+.queued:
+    mov [nchanged], rcx
+    mov [peer + Peer.first], rcx
+    mov rax, [last_seq]
+    mov [peer + Peer.since], rax
+    invoke sort, rsi, rcx, 8, &by_turn
     mov qword [peer + Peer.sent_seq], 0
     mov qword [push_left], PUSH_MOST
     mov byte [greeted], 1
@@ -788,17 +832,18 @@ proc feed, rbx, r12, r13, r14, r15
     test eax, eax
     jz .entries
     xor r14d, r14d              ; r14 — ещё идёт первый проход по полному индексу
-    mov rbx, [peer + Peer.cursor]
-    cmp rbx, [peer + Peer.end]
-    jae .changed
-    inc qword [peer + Peer.cursor]
-    mov r14b, [peer + Peer.full]
-    jmp .feed
-.changed:
     mov rax, [changed]
     mov rcx, [changed_head]
-    mov ebx, [rax + rcx * 4]
+    mov rbx, [rax + rcx * 8]
     inc qword [changed_head]
+    cmp rcx, [peer + Peer.first]
+    jae .feed
+    mov r14b, [peer + Peer.full]
+    ; Изменённая уже после соединения стоит в очереди ещё раз, дальше.
+    entry rax, rbx
+    mov rax, [rax + Entry.seq]
+    cmp rax, [peer + Peer.since]
+    ja .entry
 .feed:
     invoke feed_entry, rbx
     test eax, eax

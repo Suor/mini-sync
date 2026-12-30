@@ -22,9 +22,9 @@ struct Peer {
     connected: bool = false
     incoming: bool = false
     epoch: u64 = 0
-    /// Первый проход по индексу: следующая запись; потом шлётся changed.
-    cursor: u64 = 0
-    end: u64 = 0
+    /// Сколько первых в changed легло туда при соединении и последний seq на тот момент.
+    first: u64 = 0
+    since: u64 = 0
     full: bool = false
     acked: u64 = 0
     /// Номер последнего SYNCED.
@@ -133,14 +133,25 @@ fn Sync.on_hello(mut s: Sync, b: [u8], mut c: Cur) needs { Sys } fails { Err } {
         let folder = c.text()
         s.peer_map.push(folder_named(s.conf.folders, b[folder.0..folder.1]))
     }
-    s.peer.cursor = s.conf.folders.len()
-    s.peer.end = s.ix.ents.len()
-    s.changed.clear()
+    let queue: Vec<u32> = []
+    for id in s.conf.folders.len()..s.ix.ents.len() {
+        if s.peer.full || s.ix.ents[id].seq > s.peer.acked { queue.push(id.to_u32()) }
+    }
+    queue.sort_by { a, b => s.ix.turn(a).cmp(s.ix.turn(b)) }
+    s.peer.first = queue.len()
+    s.changed = queue
     s.changed_head = 0
+    s.peer.since = s.ix.last_seq
     s.push_left = PUSH
     s.greeted = true
     say("peer connected")
     if s.log.bloated() { s.log.compact(s.ix, s.conf.folders, s.peer.acked) }
+}
+
+/// Папки, удаления и принятое от пира — по номеру; своё — как менялось, иначе ссылка в .git обгонит свои объекты.
+fn Index.turn(ix: Index, id: u32) -> u64 {
+    let e = ix.at(id)
+    if e.seq != 0 && e.state == LIVE && e.kind != DIR { 1 << 63 | e.seq } else { id.to_u64() }
 }
 
 fn Sync.folder_here(s: Sync, theirs: u16) -> Option<u32> {
@@ -249,7 +260,7 @@ fn read_into(mut out: Vec<u8>, f: i32, n: u64, off: u64) -> bool needs { Sys } {
     Sys.pread(f, mut b, off.to_i64()) == n.to_i64()
 }
 
-fn Sync.unsent(s: Sync) -> bool { s.peer.cursor < s.peer.end || s.changed_head < s.changed.len() }
+fn Sync.unsent(s: Sync) -> bool { s.changed_head < s.changed.len() }
 
 /// Наполняет исходящий буфер: сначала индекс, затем файлы по запросам.
 fn Sync.feed(mut s: Sync) needs { Sys } {
@@ -257,9 +268,11 @@ fn Sync.feed(mut s: Sync) needs { Sys } {
         let pushed: Vec<u32> = []
         let at = s.frame(ENTRIES)
         while s.outb.len() - at < 64 << 10 && s.unsent() {
-            let first = s.peer.cursor < s.peer.end
-            let id = if first { s.peer.cursor.to_u32() } else { s.changed[s.changed_head] }
-            if first { s.peer.cursor += 1 } else { s.changed_head += 1 }
+            let id = s.changed[s.changed_head]
+            let first = s.changed_head < s.peer.first
+            s.changed_head += 1
+            // Изменённая уже после соединения стоит в очереди ещё раз, дальше.
+            if first && s.ix.at(id).seq > s.peer.since { continue }
             if !s.feed_entry(id) || first && s.peer.full { continue }
             let e = s.ix.at(id)
             // Больше BATCH файлов получатель без запроса не примет.
@@ -274,6 +287,7 @@ fn Sync.feed(mut s: Sync) needs { Sys } {
     if !s.unsent() {
         s.changed.clear()
         s.changed_head = 0
+        s.peer.first = 0
         if !(s.peer.sent_seq is .Some(n) && n == s.ix.last_seq) {
             s.peer.sent_seq = .Some(s.ix.last_seq)
             let at = s.frame(SYNCED)

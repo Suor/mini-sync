@@ -41,7 +41,7 @@ void end_frame(size_t at) {
 }
 size_t queued(void) { return outb.len - out_head; }
 
-static bool index_left(void) { return peer.cursor < peer.end || changed_head < nchanged; }
+static bool index_left(void) { return changed_head < nchanged; }
 bool more_to_send(void) { return serve_head < nserves || index_left(); }
 bool all_sent(void) { return peer.has_synced && !index_left() && !outb.len; }
 
@@ -75,7 +75,7 @@ static void clear_serves(void) {
 }
 static void clear_changed(void) {
     release(changed, nchanged * sizeof *changed);
-    changed_head = nchanged = 0;
+    changed_head = nchanged = peer.first = 0;
 }
 
 void disconnect(i64 e, bool keep) {
@@ -104,6 +104,16 @@ static bool take_text(Cur *c, const char *want) {
     return n == strlen(want) && !memcmp(p, want, n);
 }
 
+// Папки, удаления и принятое от пира — по номеру; своё — как менялось, иначе ссылка в .git обгонит свои объекты.
+static u64 turn(u32 id) {
+    const Entry *e = &ents[id];
+    return e->seq && e->state == LIVE && e->kind != K_DIR ? 1ull << 63 | e->seq : id;
+}
+static int by_turn(const void *a, const void *b) {
+    u64 x = turn(*(const u32 *)a), y = turn(*(const u32 *)b);
+    return (x > y) - (x < y);
+}
+
 static i64 on_hello(Cur *c) {
     if (!take_text(c, PROTOCOL) || !take_text(c, cfg.peer)) return E_WRONG;
     peer.epoch = get64(c);
@@ -118,9 +128,13 @@ static i64 on_hello(Cur *c) {
         peer_map[nmap++] = f;
     }
     if (c->bad) return E_TORN;
-    peer.cursor = nfolders;
-    peer.end = nents;
     clear_changed();
+    for (u32 id = nfolders; id < nents; id++) {
+        if (peer.full || ents[id].seq > peer.acked) changed[nchanged++] = id;
+    }
+    sort(changed, nchanged, sizeof *changed, by_turn);
+    peer.first = nchanged;
+    peer.since = last_seq;
     peer.sent_seq = 0;
     push_left = PUSH;
     greeted = true;
@@ -301,8 +315,10 @@ void feed(void) {
         u32 pushed[BATCH], n = 0;
         size_t at = frame(ENTRIES);
         while (outb.len - at < 64 << 10 && index_left()) {
-            bool first = peer.cursor < peer.end;
-            u32 id = first ? peer.cursor++ : changed[changed_head++];
+            u32 id = changed[changed_head];
+            bool first = changed_head++ < peer.first;
+            // Изменённая уже после соединения стоит в очереди ещё раз, дальше.
+            if (first && ents[id].seq > peer.since) continue;
             if (!feed_entry(id) || first && peer.full) continue;
             Entry *e = &ents[id];
             u64 cost = e->size + PUSH / BATCH;

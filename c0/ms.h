@@ -202,7 +202,7 @@ extern int me, ino, watch_err;
 extern u32 *wds, nwds, ndirty, nquick;
 extern i64 first_event, last_event;
 extern bool rescan, greeted;
-extern u32 *changed; // записи, изменённые после первого прохода; шлются по порядку
+extern u32 *changed; // что объявить пиру, по порядку
 extern size_t changed_head, nchanged;
 void init_scan(void);
 bool is_temp(const char *name, size_t len);
@@ -259,8 +259,8 @@ enum { HELLO = 1, ENTRIES, SYNCED, REQUEST, DATA, END, CONTENT };
 typedef struct {
     int fd;
     bool connected, incoming, full, has_synced;
-    // Первый проход по индексу: следующая запись; потом шлётся changed.
-    u32 cursor, end;
+    // Сколько первых в changed легло туда при соединении и последний seq на тот момент.
+    u64 first, since;
     u64 epoch, acked, synced;
     u64 sent_seq; // номер последнего SYNCED плюс один
 } Peer;

@@ -27,9 +27,9 @@ struct Peer {
     connected: bool = false,
     incoming: bool = false,
     epoch: u64 = 0,
-    // Первый проход по индексу: следующая запись; потом шлётся changed.
-    cursor: i64 = 0,
-    end: i64 = 0,
+    // Сколько первых в changed легло туда при соединении и последний seq на тот момент.
+    first: i64 = 0,
+    since: u64 = 0,
     full: bool = false,
     acked: u64 = 0,
     sent_seq: u64 = 0, // номер последнего SYNCED плюс один
@@ -141,6 +141,12 @@ fn receive_all() -> i64 {
     return end;
 }
 
+// Папки, удаления и принятое от пира — по номеру; своё — как менялось, иначе ссылка в .git обгонит свои объекты.
+fn turn(id: u32) -> u64 {
+    let e .= ents[id];
+    return if e.seq != 0 && e.state == LIVE && e.kind != DIR { (1 as! u64) << 63 | e.seq } else { id };
+}
+
 fn on_hello(c: Cur&) -> i64 {
     if get_text(c) != PROTOCOL || get_text(c) != cfg.peer { return E_WRONG; }
     peer.epoch = get64(c);
@@ -153,10 +159,14 @@ fn on_hello(c: Cur&) -> i64 {
         for &d, i in folders { if d.name == name { f = i; } }
         peer_map.push(f);
     }
-    peer.cursor = folders.len;
-    peer.end = ents.len;
     changed.clear();
     changed_head = 0;
+    for id in folders.len..ents.len {
+        if peer.full || ents[id].seq > peer.acked { changed.push(id as! u32); }
+    }
+    sort(changed[..]) { a, b => turn(a) < turn(b) };
+    peer.first = changed.len;
+    peer.since = last_seq;
     peer.sent_seq = 0;
     push_left = PUSH;
     greeted = true;
@@ -267,32 +277,30 @@ fn push(id: u32) {
 
 // Наполняет исходящий буфер: сначала индекс, затем файлы по запросам.
 fn feed() {
-    while queued() < OUT_HIGH && (peer.cursor < peer.end || changed_head < changed.len) {
+    while queued() < OUT_HIGH && changed_head < changed.len {
         var pushed: u32[>..] = [];
         let at = frame(ENTRIES);
-        while outb.len - at < 64 << 10 && (peer.cursor < peer.end || changed_head < changed.len) {
-            let first = peer.cursor < peer.end;
-            var id = peer.cursor;
-            if first {
-                peer.cursor += 1;
-            } else {
-                id = changed[changed_head];
-                changed_head += 1;
-            }
+        while outb.len - at < 64 << 10 && changed_head < changed.len {
+            let id = changed[changed_head];
+            let first = changed_head < peer.first;
+            changed_head += 1;
+            // Изменённая уже после соединения стоит в очереди ещё раз, дальше.
+            if first && ents[id].seq > peer.since { continue; }
             if !feed_entry(id) || first && peer.full { continue; }
             let e .= ents[id];
             // Больше BATCH файлов получатель без запроса не примет.
             let cost = e.size as! i64 + PUSH / BATCH;
             if e.state != LIVE || e.kind != FILE || e.size > BLOCK || cost > push_left { continue; }
             push_left -= cost;
-            pushed.push(id as! u32);
+            pushed.push(id);
         }
         end_frame(at);
         for id in pushed { push(id); }
     }
-    if peer.cursor >= peer.end && changed_head == changed.len {
+    if changed_head == changed.len {
         changed.clear();
         changed_head = 0;
+        peer.first = 0;
         if peer.sent_seq != last_seq + 1 {
             peer.sent_seq = last_seq + 1;
             let at = frame(SYNCED);

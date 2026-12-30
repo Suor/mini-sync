@@ -129,9 +129,9 @@ struct Peer {
     epoch: u64,
     /// Номер папки у пира → у нас.
     map: Vec<Option<u32>>,
-    /// Первый проход по индексу: следующая запись; потом шлётся `changed`.
-    cursor: usize,
-    end: usize,
+    /// Сколько первых в `changed` легло туда при соединении и последний seq на тот момент.
+    first: usize,
+    since: u64,
     full: bool,
     acked: u64,
     synced: Option<u64>,
@@ -153,8 +153,8 @@ impl Peer {
             head: 0,
             epoch: 0,
             map: vec![],
-            cursor: 0,
-            end: 0,
+            first: 0,
+            since: 0,
             full: false,
             acked: 0,
             synced: None,
@@ -1552,8 +1552,15 @@ impl Daemon {
                 if p.full {
                     p.acked = 0;
                 }
-                (p.cursor, p.end) = (self.names.len(), self.ix.e.len());
-                self.changed.clear();
+                let e = &self.ix.e;
+                let mut ids: Vec<u32> = (self.names.len()..e.len()).filter(|&id| p.full || e[id].seq > p.acked).map(|id| id as u32).collect();
+                // Папки, удаления и принятое от пира — по номеру; своё — как менялось, иначе ссылка в .git обгонит свои объекты.
+                ids.sort_unstable_by_key(|&id| {
+                    let e = &e[id as usize];
+                    if e.seq != 0 && e.state == LIVE && e.kind != DIR { 1 << 63 | e.seq } else { id as u64 }
+                });
+                (p.first, p.since) = (ids.len(), self.ix.seq);
+                self.changed = ids.into();
                 self.sent_seq = 0;
                 eprintln!("peer connected");
                 if self.journal.bloated() {
@@ -1615,23 +1622,18 @@ impl Daemon {
     /// Наполняет исходящий буфер: сначала индекс, затем файлы по запросам.
     fn feed(&mut self) {
         let Some(mut p) = self.peer.take_if(|p| p.hello) else { return };
-        while p.queued() < OUT_HIGH && (p.cursor < p.end || !self.changed.is_empty()) {
-            let (mut cursor, end, full, acked) = (p.cursor, p.end, p.full, p.acked);
+        while p.queued() < OUT_HIGH && !self.changed.is_empty() {
+            let (mut left, since, full, acked) = (p.first, p.since, p.full, p.acked);
             let (mut push, mut budget) = (vec![], p.push);
             p.frame(ENTRIES, |b| {
                 let start = b.len();
                 while b.len() - start < 64 << 10 {
-                    let first = cursor < end;
-                    let id = if first {
-                        cursor += 1;
-                        cursor as u32 - 1
-                    } else if let Some(id) = self.changed.pop_front() {
-                        id
-                    } else {
-                        break;
-                    };
+                    let Some(id) = self.changed.pop_front() else { break };
+                    let first = left > 0;
+                    left -= first as usize;
                     let e = &self.ix.e[id as usize];
-                    if (e.state == LIVE || e.state == DEAD) && (full || e.seq > acked) {
+                    // Изменённая уже после соединения стоит в очереди ещё раз, дальше.
+                    if (e.state == LIVE || e.state == DEAD) && (full || e.seq > acked) && !(first && e.seq > since) {
                         self.ix.encode(b, id);
                         if !(first && full) && e.state == LIVE && e.kind == FILE && e.size <= BLOCK as u64 && e.size + PUSH / BATCH as u64 <= budget {
                             // Больше BATCH файлов получатель без запроса не примет.
@@ -1641,12 +1643,12 @@ impl Daemon {
                     }
                 }
             });
-            (p.cursor, p.push) = (cursor, budget);
+            (p.first, p.push) = (left, budget);
             for id in push {
                 self.push(&mut p, id);
             }
         }
-        if p.cursor >= p.end && self.changed.is_empty() && self.sent_seq != self.ix.seq + 1 {
+        if self.changed.is_empty() && self.sent_seq != self.ix.seq + 1 {
             self.sent_seq = self.ix.seq + 1;
             let seq = self.ix.seq;
             p.frame(SYNCED, |b| b.extend(seq.to_le_bytes()));
@@ -1773,7 +1775,7 @@ impl Daemon {
 
     fn status(&self, out: &mut Vec<u8>) {
         let peer = match &self.peer {
-            Some(p) if p.hello && p.synced.is_some() && p.cursor >= p.end && self.changed.is_empty() && p.out.is_empty() => "online",
+            Some(p) if p.hello && p.synced.is_some() && self.changed.is_empty() && p.out.is_empty() => "online",
             Some(p) if p.hello => "syncing",
             _ => "offline",
         };
@@ -1922,7 +1924,7 @@ impl Daemon {
                 due = due.min(events);
             }
             // Буфер ушёл весь, а слать ещё есть что: сокет об этом не разбудит.
-            let more = |p: &Peer| p.hello && p.queued() == 0 && (!p.serve.is_empty() || p.cursor < p.end || !self.changed.is_empty());
+            let more = |p: &Peer| p.hello && p.queued() == 0 && (!p.serve.is_empty() || !self.changed.is_empty());
             if self.rescan || self.peer.as_ref().is_some_and(more) {
                 due = now;
             }
