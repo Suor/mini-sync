@@ -18,25 +18,27 @@ two runs, Syncthing 2.1.7 also has one of the day before. CPU is seconds of the 
 10 s of Syncthing's last times is its default pause after a change. Its rescan took 2.3 s one day and about a minute the next,
 we did not find out why.
 
-## Seven versions
+## Nine versions
 
 2026-12-30, p1. Transfers are on the simulated near and good network below, 18–40 interleaved runs of each version, medians,
 seconds, taken before the CPU optimizations below. C0 is C without any libraries, with its own `_start` and raw system calls.
 ASM is NASM for x86-64, ported from C0 and then optimized, it was measured later and not on the simulated network.
+Neither were C++ and Zig. C++ is C++26 with modules and reflection, built with GCC 16, its RSS includes 2 MB or so of its
+libraries. Zig goes without libc and is built with `ReleaseSafe`, bounds and overflows are checked.
 
-| | Rust | Goose | C | Blood | V | C0 | ASM |
-|---|---|---|---|---|---|---|---|
-| Edit of one file | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 | — |
-| Edit while 8 MB is in flight | 0.028 | 0.028 | 0.028 | 0.028 | 0.028 | 0.028 | — |
-| 500 files, 4 MB | 0.126 | 0.127 | 0.131 | 0.127 | 0.127 | 0.120 | — |
-| 3000 files, 14 MB | 0.39 | 0.39 | 0.40 | 0.39 | 0.40 | 0.40 | — |
-| New 8 MB file | 0.26 | 0.27 | 0.27 | 0.27 | 0.27 | 0.26 | — |
-| CPU, 2000 small files, relative | 1.01 | 1.03 | 1.03 | 1.05 | 1.06 | 1.00 | 0.90 |
-| RSS, empty folder | 3.0 MB | 3.4 MB | 2.2 MB | 3.0 MB | 2.8 MB | 0.3 MB | 0.2 MB |
-| RSS, 30,000 files | 6.2 MB | 6.6 MB | 5.6 MB | 6.3 MB | 6.3 MB | 3.6 MB | 3.2 MB |
-| RSS right after sending 30,000 files | 7.1 MB | 7.3 MB | 6.5 MB | 7.1 MB | 7.8 MB | 4.2 MB | 4.3 MB |
-| RSS a minute later | 6.1 MB | 6.4 MB | 5.8 MB | 6.0 MB | 6.1 MB | 3.5 MB | 3.3 MB |
-| Binary | 662 KB | 267 KB | 105 KB | 389 KB | 229 KB | 135 KB | 125 KB |
+| | Rust | Goose | C | Blood | V | C0 | ASM | C++ | Zig |
+|---|---|---|---|---|---|---|---|---|---|
+| Edit of one file | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 | — | — | — |
+| Edit while 8 MB is in flight | 0.028 | 0.028 | 0.028 | 0.028 | 0.028 | 0.028 | — | — | — |
+| 500 files, 4 MB | 0.126 | 0.127 | 0.131 | 0.127 | 0.127 | 0.120 | — | — | — |
+| 3000 files, 14 MB | 0.39 | 0.39 | 0.40 | 0.39 | 0.40 | 0.40 | — | — | — |
+| New 8 MB file | 0.26 | 0.27 | 0.27 | 0.27 | 0.27 | 0.26 | — | — | — |
+| CPU, 2000 small files, relative | 1.01 | 1.03 | 1.03 | 1.05 | 1.06 | 1.00 | 0.90 | 1.05 | 1.09 |
+| RSS, empty folder | 3.0 MB | 3.4 MB | 2.2 MB | 3.0 MB | 2.8 MB | 0.3 MB | 0.2 MB | 4.4 MB | 0.4 MB |
+| RSS, 30,000 files | 6.2 MB | 6.6 MB | 5.6 MB | 6.3 MB | 6.3 MB | 3.6 MB | 3.2 MB | 7.6 MB | 3.4 MB |
+| RSS right after sending 30,000 files | 7.1 MB | 7.3 MB | 6.5 MB | 7.1 MB | 7.8 MB | 4.2 MB | 4.3 MB | 8.4 MB | 4.1 MB |
+| RSS a minute later | 6.1 MB | 6.4 MB | 5.8 MB | 6.0 MB | 6.1 MB | 3.5 MB | 3.3 MB | 7.7 MB | 3.5 MB |
+| Binary | 682 KB | 272 KB | 105 KB | 404 KB | 233 KB | 139 KB | 126 KB | 383 KB | 245 KB |
 
 CPU is of both sides together, folders in memory, 13 interleaved runs on a busy machine: each run is compared to its own
 average, then medians are. Almost all of it is spent in the kernel, so the language hardly shows. C0 was 8–24% ahead until
@@ -50,26 +52,26 @@ cost its receiver 467 ms of CPU against 770 ms in Rust and 885 ms in C0, medians
 
 Code without comments and blank lines. Statements are counted approximately, model tokens are an estimate for the whole source.
 
-| | Rust | Goose | C | Blood | V | C0 | ASM |
-|---|---|---|---|---|---|---|---|
-| Lines | 2969 | 3009 | 2844 | 3013 | 4467 | 3482 | 9642 |
-| Words | 12,114 | 15,795 | 14,680 | 16,391 | 16,574 | 19,686 | 29,540 |
-| Characters | 85,416 | 86,046 | 87,501 | 95,973 | 95,298 | 115,002 | 164,574 |
-| Functions | 175 | 229 | 224 | 270 | 322 | 331 | — |
-| Statements | 1937 | 2550 | 2317 | 2517 | 2863 | 2816 | — |
-| Model tokens, with comments | 53,000 | 51,000 | 54,000 | 61,000 | 60,000 | 73,000 | 121,000 |
+| | Rust | Goose | C | Blood | V | C0 | ASM | C++ | Zig |
+|---|---|---|---|---|---|---|---|---|---|
+| Lines | 2969 | 3014 | 2857 | 3024 | 4486 | 3495 | 9685 | 2812 | 3200 |
+| Words | 12,143 | 15,835 | 14,764 | 16,446 | 16,650 | 19,770 | 29,652 | 12,779 | 16,389 |
+| Characters | 85,603 | 86,221 | 87,965 | 96,291 | 95,686 | 115,465 | 165,213 | 88,550 | 109,780 |
+| Functions | 175 | 230 | 226 | 271 | 323 | 333 | — | 307 | 292 |
+| Statements | 1941 | 2559 | 2327 | 2527 | 2877 | 2826 | — | 2089 | 1950 |
+| Model tokens, with comments | 53,000 | 51,000 | 54,000 | 61,000 | 60,000 | 73,000 | 121,000 | 52,000 | 64,000 |
 
 Goose, Blood and V include a layer of system calls in C, 300 lines or so. `v fmt` puts every short `if` on three lines.
 
 Writing each with Claude Opus 5.6, until the tests passed for the first time:
 
-| | Rust | Goose | C | Blood | V | ASM |
-|---|---|---|---|---|---|---|
-| Minutes | 10 | 10 | 6 | 11 | 10 | 26 |
-| Tokens written | 72,000 | 62,000 | 52,000 | 85,000 | 74,000 | 189,000 |
+| | Rust | Goose | C | Blood | V | ASM | C++ | Zig |
+|---|---|---|---|---|---|---|---|---|
+| Minutes | 10 | 10 | 6 | 11 | 10 | 26 | 13 | 21 |
+| Tokens written | 72,000 | 62,000 | 52,000 | 85,000 | 74,000 | 189,000 | 82,000 | 121,000 |
 
 Rust was the first, the design took another 10 minutes and 31,000 tokens. The rest are ports, with learning the language
-included for Goose, Blood and V. C0 grew out of C step by step, in 50 minutes and 101,000 tokens along with its own
+included for Goose, Blood, V and Zig. C0 grew out of C step by step, in 50 minutes and 101,000 tokens along with its own
 optimizations and measurements. ASM is a port of C0. Optimizing it took another 110 minutes, mostly of tests and
 measurements, and 148,000 tokens, and added 468 lines.
 

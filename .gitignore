@@ -6,3 +6,7 @@ __pycache__
 /v/mini-sync
 /c0/mini-sync
 /asm/mini-sync
+/cpp/mini-sync
+/cpp/gcm.cache
+/zig/mini-sync
+/zig/.zig-cache

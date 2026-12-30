@@ -12,14 +12,17 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 PLACES = {"rust": "rust/target/release/mini-sync", "goose": "goose/mini-sync", "c": "c/mini-sync", "blood": "blood/mini-sync",
-          "v": "v/mini-sync", "c0": "c0/mini-sync", "asm": "asm/mini-sync"}
+          "v": "v/mini-sync", "c0": "c0/mini-sync", "asm": "asm/mini-sync",
+          "cpp": "cpp/mini-sync", "zig": "zig/mini-sync"}
 KINDS = os.environ.get("KINDS", " ".join(PLACES)).split()
 BIN = {k: Path(os.environ.get(f"{k.upper()}_BIN", ROOT / PLACES[k])) for k in KINDS}
 PAIRS = [("rust", "rust"), ("goose", "goose"), ("c", "c"), ("rust", "goose"), ("goose", "rust"), ("rust", "c"), ("c", "goose"),
          ("blood", "blood"), ("blood", "rust"), ("c", "blood"),
          ("v", "v"), ("v", "rust"), ("goose", "v"),
          ("c0", "c0"), ("c0", "rust"), ("v", "c0"),
-         ("asm", "asm"), ("asm", "rust"), ("c0", "asm")]
+         ("asm", "asm"), ("asm", "rust"), ("c0", "asm"),
+         ("cpp", "cpp"), ("cpp", "rust"), ("c", "cpp"),
+         ("zig", "zig"), ("zig", "rust"), ("c", "zig")]
 PAIRS = [p for p in PAIRS if set(p) <= set(KINDS)]
 
 

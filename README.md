@@ -2,9 +2,10 @@
 
 **Linux only**, kernel 5.6 or newer.
 
-Folder sync between two laptops, written seven times — in Rust, [Goose](https://aardappel.github.io/goose/), C,
-[Blood](https://blood-lang.org/), [V](https://vlang.io/), in C without any libraries, not even libc, and in x86-64 assembly. All seven do the same, share the
-config and the protocol, and any two can be paired. The Rust one is released, the others are kept for comparison.
+Folder sync between two laptops, written nine times — in Rust, [Goose](https://aardappel.github.io/goose/), C, C++26,
+[Zig](https://ziglang.org/), [Blood](https://blood-lang.org/), [V](https://vlang.io/), in C without any libraries, not even libc,
+and in x86-64 assembly. All nine do the same, share the config and the protocol, and any two can be paired. The Rust one is
+released, the others are kept for comparison.
 
 An edited file arrives 10 or more times faster than with Syncthing or Mutagen, on a good network hundreds of times. It takes
 13 to 22 times less memory. With many files it takes 20 to 70 times less CPU than Syncthing and 3 to 5 times less than
@@ -24,6 +25,8 @@ curl -L https://github.com/Suor/mini-sync/releases/latest/download/mini-sync-x86
 cd rust && cargo build --release                  # rust/target/release/mini-sync
 cd goose && goose build main.goose                # goose/mini-sync, Goose v2026.6 or newer
 make -C c                                         # c/mini-sync
+make -C cpp                                       # cpp/mini-sync, C++26, GCC 16
+make -C zig                                       # zig/mini-sync, Zig 0.17
 make -C c0                                        # c0/mini-sync, C without libraries
 make -C asm                                       # asm/mini-sync, NASM, x86-64 only
 cd blood && blood build -o mini-sync              # blood/mini-sync, Blood 0.0.26 with Clang 21
@@ -119,7 +122,7 @@ Commands: `run`, `status`, `list FOLDER`, `rescan`, and `check`, which shows wha
 
 ## Tests
 
-`test/run` runs the scenarios on nineteen pairs of versions, `KINDS="rust c"` leaves only some of them. `test/bench.py`
+`test/run` runs the scenarios on twenty-five pairs of versions, `KINDS="rust c"` leaves only some of them. `test/bench.py`
 measures speed, CPU and memory.
 
 ## Measurements
@@ -142,7 +145,7 @@ Simulated networks, seconds, medians. Syncthing waits 10 s after a change by def
 | RSS, 10,000 files | 7 MB | 7 MB | 7 MB | 155 MB | 92 MB |
 
 Good is 300 Mbit/s near and 50 far with no loss, poor is 20 and 10 Mbit/s with 1% and 2% of packets lost; far is 300 ms away.
-All versions are equally fast, see [Seven versions](BENCHMARKS.md#seven-versions) for what differs.
+All versions are equally fast, see [Nine versions](BENCHMARKS.md#nine-versions) for what differs.
 
 Changes inside `.git` wait for a second of silence on purpose, so that a ref does not arrive before its objects. The commit
 above is to a repo not touched lately, right after another one Mutagen takes 0.08 s.
