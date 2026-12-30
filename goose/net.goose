@@ -337,7 +337,8 @@ fn serve(s: Serve&) -> i64 {
         s.off += n;
     }
     var m = Meta { .. };
-    if ms_fstat(s.fd, m) < 0 || m != s.m {
+    // Недочитанное из-за ошибки диска целым не назвать.
+    if s.off < size || ms_fstat(s.fd, m) < 0 || m != s.m {
         mark_dirty(s.id);
         return E_CHANGED;
     }

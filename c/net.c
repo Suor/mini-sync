@@ -281,7 +281,8 @@ static i64 serve(Serve *s) {
         s->off += n;
     }
     Meta m;
-    if (stat_fd(s->fd, &m) || !same_meta(m, s->m)) {
+    // Недочитанное из-за ошибки диска целым не назвать.
+    if (s->off < s->m.size || stat_fd(s->fd, &m) || !same_meta(m, s->m)) {
         mark_dirty(s->id);
         return E_CHANGED;
     }

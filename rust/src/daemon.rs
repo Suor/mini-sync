@@ -1662,7 +1662,7 @@ impl Daemon {
             p.out.extend(s.off.to_le_bytes());
             let body = p.out.len();
             p.out.resize(body + n, 0);
-            if sys::pread(fd, &mut p.out[body..], s.off)? != n {
+            if !sys::pread(fd, &mut p.out[body..], s.off).is_ok_and(|got| got == n) {
                 p.out.truncate(at);
                 break;
             }
@@ -1672,7 +1672,8 @@ impl Daemon {
             }
             s.off += n as u64;
         }
-        if sys::fstat(fd)? != s.m {
+        // Недочитанное из-за ошибки диска целым не назвать.
+        if s.off < s.m.size || sys::fstat(fd)? != s.m {
             self.mark(s.id);
             return Err(retry("changed"));
         }
