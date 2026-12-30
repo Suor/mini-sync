@@ -42,6 +42,7 @@ var peer = Peer { .. };
 // Номер папки у пира → у нас, -1 — такой нет.
 var peer_map: i64[>..];
 var inb: u8[>..];
+var in_head = 0;
 var in_len = 0;
 var outb: u8[>..];
 var out_head = 0;
@@ -86,6 +87,7 @@ fn disconnect(e: i64, keep: bool) {
     peer = Peer { .. };
     greeted = false;
     peer_map.clear();
+    in_head = 0;
     in_len = 0;
     outb.clear();
     out_head = 0;
@@ -106,8 +108,14 @@ fn receive_all() -> i64 {
     var total = 0;
     var end = 0;
     while total < 4 << 20 && end == 0 {
-        if inb.len < in_len + CHUNK { inb.resize(in_len + CHUNK, 0); }
-        let n = ms_recv(peer.fd, inb[in_len..]);
+        // Начало недочитанного двигается редко: копировать его при каждом чтении заметно.
+        if in_head > 2 * CHUNK {
+            inb[..in_len].move_from(inb[in_head..in_head + in_len]);
+            in_head = 0;
+        }
+        let from = in_head + in_len;
+        if inb.len < from + CHUNK { inb.resize(from + CHUNK, 0); }
+        let n = ms_recv(peer.fd, inb[from..from + CHUNK]);
         if n == EAGAIN { break; }
         if n > 0 {
             in_len += n;
@@ -115,7 +123,7 @@ fn receive_all() -> i64 {
         } else {
             end = if n == 0 { E_CLOSED } else { n };
         }
-        var c = Cur { b: inb[..in_len] };
+        var c = Cur { b: inb[in_head..in_head + in_len] };
         var at = 0;
         while left(c) >= 4 {
             let size = get32(c);
@@ -126,8 +134,8 @@ fn receive_all() -> i64 {
             if e < 0 { return e; }
             at = c.at;
         }
-        inb[..in_len - at].move_from(inb[at..in_len]);
         in_len -= at;
+        in_head = if in_len > 0 { in_head + at } else { 0 };
     }
     if in_len == 0 && inb.len > 1 << 20 { inb.clear(); }
     return end;

@@ -21,7 +21,7 @@ Peer peer = { .fd = -1 };
 static int peer_map[1 << 16];
 static u32 nmap;
 static u8 *inb;
-static size_t in_len;
+static size_t in_head, in_len;
 Buf outb;
 static size_t out_head;
 static Serve *serves;
@@ -29,7 +29,6 @@ static size_t serve_head, nserves;
 static Buf serve_hashes;
 static i64 budget;
 static u64 push_left;
-static u8 block[BLOCK];
 
 void init_net(void) {
     inb = reserve(1ull << 30);
@@ -95,8 +94,8 @@ void disconnect(i64 e, bool keep) {
     peer = (Peer){ .fd = -1 };
     greeted = false;
     nmap = 0;
-    release(inb, in_len);
-    in_len = 0;
+    release(inb, in_head + in_len);
+    in_head = in_len = 0;
     clear(&outb);
     out_head = 0;
     clear_serves();
@@ -203,7 +202,12 @@ i64 receive_all(void) {
     i64 end = 0;
     size_t top = 0;
     for (size_t total = 0; total < 4 << 20 && !end;) {
-        i64 n = R(recv(peer.fd, inb + in_len, CHUNK, 0));
+        // Начало недочитанного двигается редко: копировать его при каждом чтении заметно.
+        if (in_head > 2 * CHUNK) {
+            memmove(inb, inb + in_head, in_len);
+            in_head = 0;
+        }
+        i64 n = R(recv(peer.fd, inb + in_head + in_len, CHUNK, 0));
         if (n == -EAGAIN) break;
         if (n <= 0) {
             end = n ? n : E_CLOSED;
@@ -211,9 +215,9 @@ i64 receive_all(void) {
         }
         in_len += n;
         total += n;
-        top = max(top, in_len);
-        Cur c = { inb, inb + in_len, false };
-        const u8 *done = inb;
+        top = max(top, in_head + in_len);
+        Cur c = { inb + in_head, inb + in_head + in_len, false };
+        const u8 *done = c.p;
         while (left(&c) >= 4) {
             u32 size = get32(&c);
             if (!size || size > 256 << 20) return E_TORN;
@@ -223,8 +227,8 @@ i64 receive_all(void) {
             if (e < 0) return e;
             done = c.p += size;
         }
-        in_len -= done - inb;
-        memmove(inb, done, in_len);
+        in_len = c.end - done;
+        in_head = in_len ? done - inb : 0;
     }
     if (!in_len) release(inb, top);
     return end;
@@ -243,15 +247,18 @@ static void push(u32 id) {
     if (fd < 0) return;
     Entry *e = &ents[id];
     Meta m;
-    if (pread_all(fd, block, e->size, 0) == (i64)e->size && !stat_fd(fd, &m) && same_meta(m, meta_of(id))) {
-        char path[PATH];
-        size_t len = path_of(id, path), at = frame(CONTENT);
-        put16(&outb, root_of(id));
-        put32(&outb, e->ver[0]);
-        put32(&outb, e->ver[1]);
-        put_text(&outb, path, len);
-        put(&outb, block, e->size);
+    char path[PATH];
+    size_t len = path_of(id, path), at = frame(CONTENT);
+    put16(&outb, root_of(id));
+    put32(&outb, e->ver[0]);
+    put32(&outb, e->ver[1]);
+    put_text(&outb, path, len);
+    // Сразу на место, лишнее копирование заметно.
+    if (pread_all(fd, room(&outb, e->size), e->size, 0) == (i64)e->size && !stat_fd(fd, &m) && same_meta(m, meta_of(id))) {
+        outb.len += e->size;
         end_frame(at);
+    } else {
+        outb.len = at;
     }
     close(fd);
 }
@@ -268,16 +275,20 @@ static i64 serve(Serve *s) {
         if (queued() >= OUT_HIGH || budget <= 0) return 0;
         size_t n = min(s->m.size - s->off, (u64)BLOCK);
         budget -= n;
-        if (pread_all(s->fd, block, n, s->off) != (i64)n) break;
-        u64 i = s->off / BLOCK, theirs;
-        if (i < s->count) memcpy(&theirs, serve_hashes.p + s->hashes + i * 8, 8);
-        if (i >= s->count || theirs != xxh64(block, n, 0)) {
-            size_t at = frame(DATA);
-            put32(&outb, s->token);
-            put64(&outb, s->off);
-            put(&outb, block, n);
+        size_t at = frame(DATA);
+        put32(&outb, s->token);
+        put64(&outb, s->off);
+        u8 *p = room(&outb, n);
+        u64 i = s->off / BLOCK, theirs = 0;
+        bool whole = pread_all(s->fd, p, n, s->off) == (i64)n;
+        if (whole && i < s->count) memcpy(&theirs, serve_hashes.p + s->hashes + i * 8, 8);
+        if (whole && (i >= s->count || theirs != xxh64(p, n, 0))) {
+            outb.len += n;
             end_frame(at);
+        } else {
+            outb.len = at;
         }
+        if (!whole) break;
         s->off += n;
     }
     Meta m;
@@ -333,6 +344,14 @@ void feed(void) {
     }
     if (serve_head == nserves && nserves) clear_serves();
     drop_dir();
+}
+
+void rest_net(void) {
+    if (!in_len) give_back(inb);
+    if (!outb.len) give_back(outb.p);
+    if (nserves) return;
+    give_back(serves);
+    give_back(serve_hashes.p);
 }
 
 i64 send_all(void) {

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use xxhash_rust::xxh64::xxh64;
 
 const BLOCK: usize = 128 << 10;
+const CHUNK: usize = 256 << 10;
 /// Очередь на отправку держится короткой, чтобы правка не ждала большой файл.
 const OUT_HIGH: usize = 256 << 10;
 /// Файлов в одной пачке записи; каждый держит дескриптор, а их обычно не больше 1024.
@@ -92,6 +93,11 @@ struct Temp {
 }
 
 /// Файл, недокачанный до обрыва.
+/// Начинает запись на диск, не дожидаясь её.
+fn write_out(t: &Temp) {
+    unsafe { libc::sync_file_range(t.file.0, 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
+}
+
 struct Partial {
     id: u32,
     name: CString,
@@ -114,6 +120,7 @@ struct Peer {
     hello: bool,
     /// Длина держится отдельно: укороченный буфер пришлось бы обнулять перед каждым чтением.
     inb: Vec<u8>,
+    in_head: usize,
     in_len: usize,
     out: Vec<u8>,
     head: usize,
@@ -138,6 +145,7 @@ impl Peer {
             incoming: connected,
             hello: false,
             inb: vec![],
+            in_head: 0,
             in_len: 0,
             out: vec![],
             head: 0,
@@ -317,8 +325,7 @@ impl Daemon {
 
     fn bump(&mut self, id: u32) {
         let e = &mut self.ix.e[id as usize];
-        let now = (sys::now_ns() / 1_000_000_000) as u32;
-        e.ver[self.me] = now.max(e.ver[self.me] + 1);
+        e.ver[self.me] = sys::now_secs().max(e.ver[self.me] + 1);
         self.announce(id);
     }
 
@@ -519,6 +526,10 @@ impl Daemon {
             if let Err(e) = self.scan_dir(f, c, &sub, path, gate, full) {
                 self.folders[f].err = Some(format!("{}: {e}", String::from_utf8_lossy(path)));
             }
+        }
+        // Порциями, пока они в кэше: иначе журнал всей папки копился бы в памяти.
+        if self.journal.pending() > 64 << 10 {
+            self.save();
         }
         if self.ix.e[id as usize].state == DEAD
             && (empty || self.ix.children(id).iter().any(|&c| self.ix.e[c as usize].state == LIVE))
@@ -1187,7 +1198,7 @@ impl Daemon {
     }
 
     fn make_temp(&mut self, n: usize) -> Result<Temp> {
-        let (id, size, src) = (self.needs[n].id, self.needs[n].m.size, self.needs[n].src);
+        let Need { id, m: Meta { size, mode, .. }, src, .. } = self.needs[n];
         let dir = self.parent_dir(id, true)?;
         let name = self.temp_name(n);
         if std::mem::take(&mut self.needs[n].resume) {
@@ -1196,21 +1207,27 @@ impl Daemon {
             sys::check(unsafe { libc::ftruncate(p.file.0, size as i64) })?;
             return Ok(Temp { need: n, file: p.file });
         }
-        let _ = sys::unlinkat(dir.0, &name, 0);
-        let file = sys::openat(dir.0, &name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600)?;
+        // Режим сразу нужный: пока файл не готов, секретнее, чем потом, он не будет.
+        let make = || sys::openat(dir.0, &name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, mode as u32 & 0o777);
+        let file = match make() {
+            Err(e) if is(&e, libc::EEXIST) => {
+                let _ = sys::unlinkat(dir.0, &name, 0);
+                make()?
+            }
+            r => r?,
+        };
         let t = Temp { need: n, file };
+        // Без старой копии содержимое придёт целиком.
+        let Some((s, was)) = src else { return Ok(t) };
         let r = (|| {
-            if let Some((s, was)) = src {
-                let old = self.open_file(s)?;
-                sys::copy(old.0, t.file.0, was.size.min(size))?;
-                if sys::fstat(old.0)? != was {
-                    self.mark(s);
-                    return Err(retry("changed"));
-                }
+            let old = self.open_file(s)?;
+            sys::copy(old.0, t.file.0, was.size.min(size))?;
+            if sys::fstat(old.0)? != was {
+                self.mark(s);
+                return Err(retry("changed"));
             }
             sys::check(unsafe { libc::ftruncate(t.file.0, size as i64) })
         })();
-        self.dir_cache = None;
         if let Err(e) = r {
             self.discard(t);
             return Err(e);
@@ -1252,9 +1269,7 @@ impl Daemon {
         let m = self.needs[n].m;
         let id = self.needs[n].id;
         if temp.is_none() && self.needs[n].src == Some((id, self.ix.meta(id))) && self.ix.e[id as usize].size == m.size {
-            let r = self.restamp(n);
-            self.dir_cache = None;
-            return r;
+            return self.restamp(n);
         }
         let t = match temp {
             Some(t) => t,
@@ -1265,10 +1280,18 @@ impl Daemon {
 
     fn arrived(&mut self, t: Temp) -> Result<()> {
         let m = self.needs[t.need].m;
-        sys::set_meta(t.file.0, m.mode, m.mtime)?;
-        // Запись начинается сразу, чтобы fsync пачки не ждал каждый файл отдельно.
-        unsafe { libc::sync_file_range(t.file.0, 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
-        self.needs[t.need].m.ino = sys::fstat(t.file.0)?.ino;
+        let now = sys::fstat(t.file.0)?;
+        // Содержимое пришло не всё.
+        if now.size != m.size {
+            self.discard(t);
+            return Err(retry("is changing at the peer"));
+        }
+        sys::set_meta(t.file.0, now.mode, m.mode, m.mtime)?;
+        self.needs[t.need].m.ino = now.ino;
+        // Большому запись начинаем сразу, пока идут остальные.
+        if m.size > BLOCK as u64 {
+            write_out(&t);
+        }
         self.needs[t.need].st = St::Ready;
         self.ready_bytes += m.size;
         self.ready.push(t);
@@ -1295,6 +1318,7 @@ impl Daemon {
                 return self.restamp(n);
             }
         }
+        self.needs[n].src = None;
         let t = self.make_temp(n)?;
         if let Err(e) = sys::pwrite(t.file.0, bytes, 0) {
             self.discard(t);
@@ -1327,12 +1351,12 @@ impl Daemon {
         self.ready_bytes = self.ready.iter().map(|t| self.needs[t.need].m.size).sum();
         // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
         let sync = |t: &Temp| sys::check(unsafe { libc::fsync(t.file.0) });
-        let failed: Vec<Option<Error>> = if ready.len() < SYNCFS_FROM {
-            ready.iter().map(|t| sync(t).err()).collect()
-        } else {
-            let all = sys::check(unsafe { libc::syncfs(ready[0].file.0) }).is_ok();
-            ready.iter().map(|t| if all { None } else { sync(t).err() }).collect()
-        };
+        let all = ready.len() >= SYNCFS_FROM && sys::check(unsafe { libc::syncfs(ready[0].file.0) }).is_ok();
+        // Иначе fsync ждал бы каждый файл отдельно.
+        if !all && ready.len() > 1 {
+            ready.iter().for_each(write_out);
+        }
+        let failed: Vec<Option<Error>> = ready.iter().map(|t| if all { None } else { sync(t).err() }).collect();
         for (t, e) in ready.into_iter().zip(failed) {
             let n = t.need;
             if self.needs[n].st != St::Ready {
@@ -1440,14 +1464,20 @@ impl Daemon {
 
     fn receive_all(&mut self) -> Result<()> {
         let p = self.peer.as_mut().unwrap();
-        let (mut inb, mut len) = (std::mem::take(&mut p.inb), p.in_len);
+        let (mut inb, mut head, mut len) = (std::mem::take(&mut p.inb), p.in_head, p.in_len);
         let mut total = 0;
         let mut eof = None;
         while total < 4 << 20 && eof.is_none() {
-            if inb.len() < len + (256 << 10) {
-                inb.resize(len + (256 << 10), 0);
+            // Начало недочитанного двигается редко: копировать его при каждом чтении заметно.
+            if head > 2 * CHUNK {
+                inb.copy_within(head..head + len, 0);
+                head = 0;
             }
-            match self.peer.as_mut().unwrap().sock.read(&mut inb[len..]) {
+            let end = head + len;
+            if inb.len() < end + CHUNK {
+                inb.resize(end + CHUNK, 0);
+            }
+            match self.peer.as_mut().unwrap().sock.read(&mut inb[end..end + CHUNK]) {
                 Ok(0) => eof = Some(Error::from(ErrorKind::UnexpectedEof)),
                 Ok(n) => {
                     len += n;
@@ -1456,20 +1486,20 @@ impl Daemon {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) => eof = Some(e),
             }
-            let mut at = 0;
-            while len - at >= 4 {
+            let (mut at, end) = (head, head + len);
+            while end - at >= 4 {
                 let n = u32::from_le_bytes(inb[at..at + 4].try_into().unwrap()) as usize;
                 if n == 0 || n > 256 << 20 {
                     return Err(Error::other("corrupted stream"));
                 }
-                if len - at - 4 < n {
+                if end - at - 4 < n {
                     break;
                 }
                 self.message(inb[at + 4], Reader(&inb[at + 5..at + 4 + n]))?;
                 at += 4 + n;
             }
-            inb.copy_within(at..len, 0);
-            len -= at;
+            len = end - at;
+            head = if len > 0 { at } else { 0 };
         }
         if len == 0 && inb.len() > 1 << 20 {
             inb = vec![];
@@ -1478,7 +1508,7 @@ impl Daemon {
             return Err(e);
         }
         let p = self.peer.as_mut().unwrap();
-        (p.inb, p.in_len) = (inb, len);
+        (p.inb, p.in_head, p.in_len) = (inb, head, len);
         Ok(())
     }
 
@@ -1526,7 +1556,6 @@ impl Daemon {
                 if let Some(root) = root.filter(|_| fits(path)) {
                     let id = self.ix.intern_path(root, path);
                     let _ = self.content(id, ver, r.0);
-                    self.dir_cache = None;
                 }
             }
             SYNCED => self.peer.as_mut().unwrap().synced = Some(r.u64()?),
@@ -1622,22 +1651,19 @@ impl Daemon {
 
     /// Содержимое без запроса; не вышло — его запросят.
     fn push(&mut self, p: &mut Peer, id: u32) {
-        let mut buf = vec![0; self.ix.e[id as usize].size as usize];
-        let read = self.open_file(id).and_then(|f| {
-            let n = sys::pread(f.0, &mut buf, 0)?;
-            Ok(n == buf.len() && sys::fstat(f.0)? == self.ix.meta(id))
-        });
-        if !read.unwrap_or(false) {
-            return;
-        }
-        let ver = self.ix.e[id as usize].ver;
+        let Ok(f) = self.open_file(id) else { return };
+        let (m, ver) = (self.ix.meta(id), self.ix.e[id as usize].ver);
+        let (at, mut ok) = (p.out.len(), false);
         p.frame(CONTENT, |b| {
             b.extend((self.ix.root(id) as u16).to_le_bytes());
             b.extend(ver[0].to_le_bytes());
             b.extend(ver[1].to_le_bytes());
             put_text(b, &self.ix.path(id));
-            b.extend(&buf);
+            ok = sys::append(f.0, b, m.size as usize, 0).unwrap_or(false) && sys::fstat(f.0).is_ok_and(|now| now == m);
         });
+        if !ok {
+            p.out.truncate(at);
+        }
     }
 
     /// Шлёт очередные блоки файла; `true`, когда он кончился.
@@ -1661,8 +1687,7 @@ impl Daemon {
             p.out.extend(s.token.to_le_bytes());
             p.out.extend(s.off.to_le_bytes());
             let body = p.out.len();
-            p.out.resize(body + n, 0);
-            if !sys::pread(fd, &mut p.out[body..], s.off).is_ok_and(|got| got == n) {
+            if !sys::append(fd, &mut p.out, n, s.off).unwrap_or(false) {
                 p.out.truncate(at);
                 break;
             }
@@ -1742,12 +1767,18 @@ impl Daemon {
             let _ = writeln!(out, "    inotify: {e}");
         }
         let mut rows = vec![(0, 0, vec![], vec![]); self.folders.len()];
+        let conflicts = self.ix.names_have(b".sync-conflict-");
+        // Соседи обычно из одного каталога.
+        let (mut up, mut root) = (NIL, 0);
         for id in self.names.len() as u32..self.ix.e.len() as u32 {
             let e = &self.ix.e[id as usize];
             if e.state == LIVE && e.kind != DIR {
-                let row = &mut rows[self.ix.root(id) as usize];
+                if e.parent != up {
+                    (up, root) = (e.parent, self.ix.root(id) as usize);
+                }
+                let row = &mut rows[root];
                 row.0 += 1;
-                if self.ix.name(id).windows(15).any(|w| w == b".sync-conflict-") {
+                if conflicts && self.ix.name(id).windows(15).any(|w| w == b".sync-conflict-") {
                     row.2.push(id);
                 }
             }
@@ -1778,6 +1809,24 @@ impl Daemon {
         }
     }
 
+    /// Возвращает системе память, занятую под работу, которой сейчас нет.
+    fn rest(&mut self) {
+        self.needs.shrink_to_fit();
+        self.dels.shrink_to_fit();
+        self.dirty.shrink_to_fit();
+        self.quick.shrink_to_fit();
+        self.changed.shrink_to_fit();
+        if let Some(p) = &mut self.peer {
+            if p.in_len == 0 {
+                p.inb = vec![];
+            }
+            p.out.shrink_to_fit();
+            p.serve.shrink_to_fit();
+        }
+        self.journal.rest();
+        unsafe { libc::malloc_trim(0) };
+    }
+
     pub fn run(mut self, control: UnixListener) -> Result<()> {
         control.set_nonblocking(true)?;
         let mut listen: Option<TcpListener> = None;
@@ -1804,6 +1853,7 @@ impl Daemon {
                     self.rescan |= f.err.take().is_some();
                 }
                 self.retry_failed();
+                self.rest();
             }
             if now >= rescan || self.rescan {
                 rescan = now + RESCAN;

@@ -54,7 +54,7 @@ void announce(u32 id) {
 
 void bump(u32 id) {
     u32 *v = &ents[id].ver[me];
-    *v = max((u32)(now_ns() / SECOND), *v + 1);
+    *v = max(now_secs(), *v + 1);
     announce(id);
 }
 
@@ -126,7 +126,7 @@ static void observe(u32 id, Meta m, int dir, const char *name) {
         e->mode = m.mode;
         return;
     }
-    char target[PATH] = "";
+    char target[PATH];
     ssize_t n = m.kind == K_LINK ? max(readlinkat(dir, name, target, sizeof target), 0) : 0;
     if (e->state == LIVE) {
         Meta was = meta_of(id);
@@ -220,6 +220,8 @@ static int scan_dir(Folder *f, u32 id, int dir, size_t base, Gate up, bool full)
         close(sub);
         if (e < 0) stop_folder(f, reason(e));
     }
+    // Порциями, пока они в кэше: иначе журнал всей папки копился бы в памяти.
+    if (jbuf.len > 64 << 10) save();
     nsubs = mark;
     if (ents[id].state == DEAD && (empty || has_live_child(id))) revive(id);
     return 0;
@@ -288,6 +290,13 @@ static bool alive(Folder *f) {
     else if (stat(f->root, &root) || stat(versions_dir, &versions) || root.st_dev != versions.st_dev) stop_folder(f, "not on the same filesystem as old versions");
     else return true;
     return false;
+}
+
+void rest_scan(void) {
+    give_back(subs);
+    if (!ndirty) give_back(dirty);
+    give_back(spare);
+    if (!nquick) give_back(quick);
 }
 
 void scan_all(void) {

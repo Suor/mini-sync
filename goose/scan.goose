@@ -71,7 +71,7 @@ fn announce(id: u32) {
 
 fn bump(id: u32) {
     let e .= ents[id];
-    e.ver[me] = max(now_secs() as! u32, e.ver[me] + 1);
+    e.ver[me] = max(ms_now_secs() as! u32, e.ver[me] + 1);
     announce(id);
 }
 
@@ -256,6 +256,8 @@ recursive fn scan_dir(f: i64, id: u32, dir: i32, up: i64, full: bool) -> i64 {
         ms_close(sub as! i32);
         if e < 0 { stop_folder_with(f, e); }
     }
+    // Порциями, пока они в кэше: иначе журнал всей папки копился бы в памяти.
+    if jbuf.len > 64 << 10 { save(); }
     subs.resize(mark);
     path.resize(base);
     if ents[id].state == DEAD && (empty || has_live_child(id)) { revive(id); }

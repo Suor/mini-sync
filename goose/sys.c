@@ -55,7 +55,15 @@ int64_t ms_open_dir(S root, S rel) {
 }
 int64_t ms_open_sub(int32_t dir, S name) { Z(n, name); return R(openat(dir, n, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)); }
 int64_t ms_open_file(int32_t dir, S name) { Z(n, name); return R(openat(dir, n, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)); }
-int64_t ms_create(int32_t dir, S name) { Z(n, name); return R(openat(dir, n, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)); }
+// Режим сразу нужный: пока файл не готов, секретнее, чем потом, он не будет.
+int64_t ms_create(int32_t dir, S name, uint16_t mode) {
+    Z(n, name);
+    int flags = O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
+    int64_t fd = R(openat(dir, n, flags, mode & 0777));
+    if (fd != -EEXIST) return fd;
+    unlinkat(dir, n, 0);
+    return R(openat(dir, n, flags, mode & 0777));
+}
 int64_t ms_append(S path) { Z(p, path); return R(open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644)); }
 void ms_close(int32_t fd) { close(fd); }
 int64_t ms_stat(int32_t dir, S name, Meta *m) {
@@ -84,10 +92,11 @@ int64_t ms_utime(int32_t dir, S name, int64_t t) {
     if (ts[1].tv_nsec < 0) ts[1].tv_nsec += NS, ts[1].tv_sec--;
     return R(utimensat(dir, n, ts, AT_SYMLINK_NOFOLLOW));
 }
-int64_t ms_set_meta(int32_t fd, uint16_t mode, int64_t t) {
+// was — какой режим уже есть.
+int64_t ms_set_meta(int32_t fd, uint16_t was, uint16_t mode, int64_t t) {
     struct timespec ts[2] = { { 0, UTIME_OMIT }, { t / NS, t % NS } };
     if (ts[1].tv_nsec < 0) ts[1].tv_nsec += NS, ts[1].tv_sec--;
-    if (fchmod(fd, mode) < 0) return -errno;
+    if (was != (mode & 0777) && fchmod(fd, mode) < 0) return -errno;
     return R(futimens(fd, ts));
 }
 int64_t ms_pread(int32_t fd, S b, int64_t off) {
@@ -240,6 +249,8 @@ int64_t ms_accept_unix(int32_t l) {
 }
 int64_t ms_poll(S fds, int64_t ms) { return R(poll((struct pollfd *)fds.data, fds.len, ms)); }
 
+// Грубые часы втрое дешевле.
+int64_t ms_now_secs(void) { struct timespec t; clock_gettime(CLOCK_REALTIME_COARSE, &t); return t.tv_sec; }
 int64_t ms_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec * NS + t.tv_nsec; }
 int64_t ms_mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 // Местное время как YYYYMMDD-HHMMSS; out — ровно 15 байт.

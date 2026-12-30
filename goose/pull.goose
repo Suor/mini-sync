@@ -257,7 +257,7 @@ fn retire(id: u32, dir: i32, tmp: const u8[:], conflict: bool) -> i64 {
     if ents[id].kind == LINK && !conflict { return ms_unlink(dir, tmp); }
     let name = name_of(id);
     var now: u8[15] = [0; 15];
-    ms_stamp(now_secs(), now);
+    ms_stamp(ms_now_secs(), now);
     let again = find(name, ".sync-conflict-") >= 0;
     if (!conflict || again) && archive(id, dir, tmp, now) == 0 { return 0; }
     let copy_name = tagged(name, str(".sync-conflict-", now, "-", cfg.name));
@@ -451,17 +451,15 @@ fn ask(n: i64) {
 }
 
 fn fill_temp(fd: i32, d: Need&) -> i64 {
-    if d.src != NIL {
-        let old = open_same(d.src);
-        if old < 0 { return old; }
-        defer ms_close(old as! i32);
-        let r = ms_copy(old as! i32, fd, min(d.src_m.size, d.m.size) as! i64);
-        if r < 0 { return r; }
-        var m = Meta { .. };
-        if ms_fstat(old as! i32, m) < 0 || m != d.src_m {
-            mark_dirty(d.src);
-            return E_CHANGED;
-        }
+    let old = open_same(d.src);
+    if old < 0 { return old; }
+    defer ms_close(old as! i32);
+    let r = ms_copy(old as! i32, fd, min(d.src_m.size, d.m.size) as! i64);
+    if r < 0 { return r; }
+    var m = Meta { .. };
+    if ms_fstat(old as! i32, m) < 0 || m != d.src_m {
+        mark_dirty(d.src);
+        return E_CHANGED;
     }
     return ms_truncate(fd, d.m.size as! i64);
 }
@@ -478,11 +476,11 @@ fn make_temp(n: i64) -> i64 {
         let r = ms_rename(dir as! i32, partial.name, dir as! i32, temp_name(n), 0);
         return if r < 0 { r } else { ms_truncate(temp.fd, d.m.size as! i64) };
     }
-    ms_unlink(dir as! i32, temp_name(n));
-    let fd = ms_create(dir as! i32, temp_name(n));
+    let fd = ms_create(dir as! i32, temp_name(n), d.m.mode);
     if fd < 0 { return fd; }
     let t = Temp { need: n, fd: fd as! i32 };
-    let r = fill_temp(t.fd, d);
+    // Без старой копии содержимое придёт целиком.
+    let r = if d.src == NIL { 0 } else { fill_temp(t.fd, d) };
     if r < 0 { discard(t); } else { temp = t; }
     return r;
 }
@@ -521,13 +519,15 @@ fn on_end(n: i64, ok: bool) -> i64 {
 
 fn arrived(n: i64) -> i64 {
     let d .= needs[n];
-    var r = ms_set_meta(temp.fd, d.m.mode, d.m.mtime);
     var m = Meta { .. };
-    if r == 0 { r = ms_fstat(temp.fd, m); }
+    var r = ms_fstat(temp.fd, m);
+    // Содержимое пришло не всё.
+    if r == 0 && m.size != d.m.size { r = E_PEER; }
+    if r == 0 { r = ms_set_meta(temp.fd, m.mode, d.m.mode, d.m.mtime); }
     if r < 0 { return r; }
     d.m.ino = m.ino;
-    // Запись начинается сразу, чтобы fsync пачки не ждал каждый файл отдельно.
-    ms_start_write(temp.fd);
+    // Большому запись начинаем сразу, пока идут остальные.
+    if d.m.size > BLOCK { ms_start_write(temp.fd); }
     d.st = READY;
     ready_bytes += d.m.size as! i64;
     ready.push(temp);
@@ -554,19 +554,18 @@ fn on_content(id: u32, v0: u32, v1: u32, bytes: const u8[:]) {
         if e.mtime == d.m.mtime && d.m.mode & SWAPPED == 0 { return; }
         if holds(id, bytes) {
             restamp(n);
-            drop_dir();
             return;
         }
     }
     let other = temp; // большой файл мог ещё не кончиться
     temp = Temp { need: -1, fd: -1 };
+    d.src = NIL;
     var r = make_temp(n);
     if r == 0 { r = min(ms_pwrite(temp.fd, bytes, 0), 0); }
     if r == 0 { r = arrived(n); }
     if r == 0 { pushed_in = true; }
     drop_temp();
     temp = other;
-    drop_dir();
 }
 
 // Содержимое id обещано запросу, который ещё ждёт ответа.
@@ -598,6 +597,8 @@ fn commit() {
     // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
     var synced: i64[>..] = [];
     let all = now.len >= SYNCFS_FROM && ms_syncfs(now[0].fd) == 0;
+    // Иначе fsync ждал бы каждый файл отдельно.
+    if !all && now.len > 1 { for t in now { ms_start_write(t.fd); } }
     for t in now { synced.push(if all { 0 } else { ms_fsync(t.fd) }); }
     for t, i in now {
         if needs[t.need].st != READY {

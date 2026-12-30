@@ -19,6 +19,11 @@ void release(void *p, size_t used) {
     if (used > 1 << 20) madvise(p, used, MADV_DONTNEED);
 }
 
+// Возвращает системе всё, что занято из зарезервированного; дальше там нули.
+void give_back(void *p) {
+    if (p) madvise(p, 1 << 30, MADV_DONTNEED);
+}
+
 void clear(Buf *b) {
     release(b->p, b->len);
     b->len = 0;
@@ -29,10 +34,13 @@ void free_buf(Buf *b) {
     *b = (Buf){ 0 };
 }
 
-void put(Buf *b, const void *p, size_t n) {
+u8 *room(Buf *b, size_t n) {
     if (!b->p) b->p = reserve(LIMIT);
     if (b->len + n > LIMIT) die("buffer overflow");
-    memcpy(b->p + b->len, p, n);
+    return b->p + b->len;
+}
+void put(Buf *b, const void *p, size_t n) {
+    memcpy(room(b, n), p, n);
     b->len += n;
 }
 
@@ -95,6 +103,8 @@ u64 xxh64(const void *data, size_t n, u64 seed) {
     return h ^ h >> 32;
 }
 
+// Грубые часы втрое дешевле.
+u32 now_secs(void) { struct timespec t; clock_gettime(CLOCK_REALTIME_COARSE, &t); return t.tv_sec; }
 i64 now_ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec * SECOND + t.tv_nsec; }
 i64 mono_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 
@@ -149,9 +159,10 @@ static struct timespec to_time(i64 t) {
     i64 ns = t % SECOND;
     return ns < 0 ? (struct timespec){ t / SECOND - 1, ns + SECOND } : (struct timespec){ t / SECOND, ns };
 }
-int set_meta(int fd, Meta m) {
+// mode — какой уже есть.
+int set_meta(int fd, u16 mode, Meta m) {
     struct timespec ts[2] = { { 0, UTIME_OMIT }, to_time(m.mtime) };
-    return fchmod(fd, m.mode) < 0 ? -errno : R(futimens(fd, ts));
+    return mode != (m.mode & 0777) && fchmod(fd, m.mode) < 0 ? -errno : R(futimens(fd, ts));
 }
 int set_mtime(int dir, const char *name, i64 t) {
     struct timespec ts[2] = { { 0, UTIME_OMIT }, to_time(t) };

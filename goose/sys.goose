@@ -33,7 +33,7 @@ const EXCHANGE: u32 = 2;
 extern fn ms_open_dir(root: const u8[:], rel: const u8[:]) -> i64;
 extern fn ms_open_sub(dir: i32, name: const u8[:]) -> i64;
 extern fn ms_open_file(dir: i32, name: const u8[:]) -> i64;
-extern fn ms_create(dir: i32, name: const u8[:]) -> i64;
+extern fn ms_create(dir: i32, name: const u8[:], mode: u16) -> i64;
 extern fn ms_append(path: const u8[:]) -> i64;
 extern fn ms_close(fd: i32);
 extern fn ms_stat(dir: i32, name: const u8[:], m: Meta&) -> i64;
@@ -46,7 +46,7 @@ extern fn ms_rmdir(dir: i32, name: const u8[:]) -> i64;
 extern fn ms_mkdir(dir: i32, name: const u8[:]) -> i64;
 extern fn ms_chmod(dir: i32, name: const u8[:], mode: u16) -> i64;
 extern fn ms_utime(dir: i32, name: const u8[:], t: i64) -> i64;
-extern fn ms_set_meta(fd: i32, mode: u16, t: i64) -> i64;
+extern fn ms_set_meta(fd: i32, was: u16, mode: u16, t: i64) -> i64;
 extern fn ms_pread(fd: i32, b: u8[:], off: i64) -> i64;
 extern fn ms_pwrite(fd: i32, b: const u8[:], off: i64) -> i64;
 extern fn ms_write(fd: i32, b: const u8[:]) -> i64;
@@ -77,13 +77,12 @@ extern fn ms_unix(path: const u8[:], serve: bool) -> i64;
 extern fn ms_accept_unix(l: i32) -> i64;
 extern fn ms_poll(fds: PollFd[:], ms: i64) -> i64;
 extern fn ms_now() -> i64;
+extern fn ms_now_secs() -> i64;
 extern fn ms_mono() -> i64;
 extern fn ms_stamp(secs: i64, out: u8[:]);
 extern fn ms_parse_stamp(s: const u8[:]) -> i64;
 
 const SECOND = 1000000000;
-
-fn now_secs() -> i64 { ms_now() / SECOND }
 
 fn put_error(out: u8[>..]&, e: i64) {
     match e {

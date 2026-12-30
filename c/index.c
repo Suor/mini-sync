@@ -8,6 +8,7 @@ static Buf names; // имена и цели симлинков, каждая с�
 static u32 *table;
 static size_t slots;
 
+bool names_have(const char *part) { return memmem(names.p, names.len, part, strlen(part)); }
 const char *name_of(u32 id) { return (char *)names.p + ents[id].name; }
 
 static const char *target_of(u32 id, size_t *len) {
@@ -169,7 +170,7 @@ Rec get_rec(Cur *c) {
 
 static const char *jpath;
 static int jfd = -1;
-static Buf jbuf;
+Buf jbuf;
 static size_t jsize, jbase; // jbase — размер после последнего сжатия
 u64 epoch;
 // Чей индекс и до какого номера уже применён.

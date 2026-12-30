@@ -48,15 +48,19 @@ typedef struct { u8 *p; size_t len; } Buf;
 
 void *reserve(size_t size);
 void release(void *p, size_t used);
+void give_back(void *p);
 void clear(Buf *b);
 void free_buf(Buf *b);
 void put(Buf *b, const void *p, size_t n);
+// Место под n байт в конце; занято оно, только когда прибавят len.
+u8 *room(Buf *b, size_t n);
 void print(Buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 bool read_file(const char *path, Buf *out);
 _Noreturn void die(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 u64 xxh64(const void *p, size_t n, u64 seed);
 i64 now_ns(void);
+u32 now_secs(void);
 i64 mono_ms(void);
 const char *reason(i64 e);
 
@@ -64,7 +68,7 @@ bool same_meta(Meta a, Meta b);
 int open_under(const char *root, const char *rel);
 int stat_at(int dir, const char *name, Meta *m);
 int stat_fd(int fd, Meta *m);
-int set_meta(int fd, Meta m);
+int set_meta(int fd, u16 mode, Meta m);
 int set_mtime(int dir, const char *name, i64 t);
 i64 pread_all(int fd, void *p, size_t n, i64 off);
 int pwrite_all(int fd, const void *p, size_t n, i64 off);
@@ -149,6 +153,8 @@ extern u64 last_seq, epoch, peer_epoch, peer_seq;
 void add_root(void);
 static inline bool is_root(u32 id) { return ents[id].parent == id; }
 const char *name_of(u32 id);
+// Есть ли такое хоть в одном имени: куда быстрее, чем спрашивать каждое.
+bool names_have(const char *part);
 bool same_target(u32 id, const char *target, size_t len);
 u32 find_child(u32 parent, const char *name, size_t len);
 u32 intern(u32 parent, const char *name, size_t len);
@@ -163,6 +169,7 @@ void open_journal(const char *path);
 void log_entry(u32 id);
 void set_seen(u64 of, u64 seq);
 void set_rules_hash(u64 h);
+extern Buf jbuf;
 void save(void);
 void compact(u64 acked);
 bool bloated(void);
@@ -188,6 +195,7 @@ void read_events(void);
 void flush_quick(void);
 void flush_dirty(void);
 void scan_all(void);
+void rest_scan(void);
 int parent_dir(u32 id, bool create);
 void drop_dir(void);
 
@@ -221,6 +229,7 @@ void retry_failed(void);
 void reset_needs(bool keep);
 void drop_partial(void);
 void pull(void);
+void rest_pull(void);
 i64 open_same(u32 id);
 void on_data(u32 n, i64 off, const u8 *p, size_t len);
 void on_end(u32 n, bool ok);
@@ -252,3 +261,4 @@ void disconnect(i64 e, bool keep);
 i64 receive_all(void);
 void feed(void);
 i64 send_all(void);
+void rest_net(void);

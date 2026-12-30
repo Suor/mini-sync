@@ -46,12 +46,19 @@ fn put_status(out: u8[>..]&) {
     var conflicts: i64[>..] = [];
     var copies: u32[>..] = [];
     for &d in folders { files.push(0); waits.push(0); errors.push(0); conflicts.push(0); }
+    let any = names_have(".sync-conflict-");
+    // Соседи обычно из одного каталога.
+    var up = NIL;
+    var f = 0;
     for id in folders.len..ents.len {
         let e .= ents[id];
         if e.state != LIVE || e.kind == DIR { continue; }
-        let f = root_of(id as! u32);
+        if e.parent != up {
+            up = e.parent;
+            f = root_of(id as! u32);
+        }
         files[f] += 1;
-        if find(name_of(id as! u32), ".sync-conflict-") >= 0 {
+        if any && find(name_of(id as! u32), ".sync-conflict-") >= 0 {
             conflicts[f] += 1;
             copies.push(id as! u32);
         }
@@ -115,7 +122,7 @@ fn control(fd: i32) {
 fn clean_dir(dir: const u8[:], dirs: u8[>..]&) {
     var list: u8[>..] = [];
     list_dir(dir, list);
-    let now = now_secs();
+    let now = ms_now_secs();
     // Список отсортирован, поэтому версии одного файла идут от старых к новым.
     var kept = dictionary<u64, i64> { .. };
     for name in split(list, '\n') {
@@ -227,6 +234,12 @@ fn watch_config() -> i32 {
     return fd;
 }
 
+// Возвращает системе память, занятую под работу, которой сейчас нет.
+fn rest() {
+    if in_len == 0 { inb.clear(); }
+    trim_memory();
+}
+
 fn run(ctl: i32) {
     var listener: i32 = -1;
     let config_ino = watch_config();
@@ -261,6 +274,7 @@ fn run(ctl: i32) {
                 d.stopped = false;
             }
             retry_failed();
+            rest();
         }
         if now >= next_scan || rescan {
             next_scan = now + RESCAN;

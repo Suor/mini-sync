@@ -120,15 +120,22 @@ pub fn utimeat(dir: i32, name: &CStr, mtime: i64) -> Result<()> {
     check(unsafe { libc::utimensat(dir, name.as_ptr(), t.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) }).map(|_| ())
 }
 
-pub fn set_meta(fd: i32, mode: u16, mtime: i64) -> Result<()> {
-    check(unsafe { libc::fchmod(fd, mode as u32) })?;
+/// `was` — какой режим уже есть.
+pub fn set_meta(fd: i32, was: u16, mode: u16, mtime: i64) -> Result<()> {
+    if was != mode & 0o777 {
+        check(unsafe { libc::fchmod(fd, mode as u32) })?;
+    }
     check(unsafe { libc::futimens(fd, times(mtime).as_ptr()) }).map(|_| ())
 }
 
 pub fn pread(fd: i32, buf: &mut [u8], off: u64) -> Result<usize> {
+    unsafe { pread_raw(fd, buf.as_mut_ptr(), buf.len(), off) }
+}
+
+unsafe fn pread_raw(fd: i32, buf: *mut u8, len: usize, off: u64) -> Result<usize> {
     let mut n = 0;
-    while n < buf.len() {
-        let r = unsafe { libc::pread(fd, buf[n..].as_mut_ptr() as *mut _, buf.len() - n, (off + n as u64) as i64) };
+    while n < len {
+        let r = unsafe { libc::pread(fd, buf.add(n) as *mut _, len - n, (off + n as u64) as i64) };
         if r < 0 {
             return Err(Error::last_os_error());
         }
@@ -138,6 +145,16 @@ pub fn pread(fd: i32, buf: &mut [u8], off: u64) -> Result<usize> {
         n += r as usize;
     }
     Ok(n)
+}
+
+/// Дописывает к `out` ровно `n` байт файла: сразу на место, без обнуления. `false` — столько не нашлось.
+pub fn append(fd: i32, out: &mut Vec<u8>, n: usize, off: u64) -> Result<bool> {
+    out.reserve(n);
+    let whole = unsafe { pread_raw(fd, out.spare_capacity_mut().as_mut_ptr() as *mut u8, n, off)? } == n;
+    if whole {
+        unsafe { out.set_len(out.len() + n) };
+    }
+    Ok(whole)
 }
 
 pub fn pwrite(fd: i32, mut buf: &[u8], mut off: u64) -> Result<()> {
@@ -166,6 +183,13 @@ pub fn copy(src: i32, dst: i32, mut len: u64) -> Result<()> {
         len -= r as u64;
     }
     Ok(())
+}
+
+/// Грубые часы втрое дешевле.
+pub fn now_secs() -> u32 {
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut t) };
+    t.tv_sec as u32
 }
 
 pub fn now_ns() -> i64 {

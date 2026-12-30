@@ -117,6 +117,12 @@ fn slot_hash(parent: u32, name: &[u8]) -> usize {
 }
 
 impl Index {
+    /// Есть ли такое хоть в одном имени: куда быстрее, чем спрашивать каждое.
+    pub fn names_have(&self, part: &[u8]) -> bool {
+        let (all, n) = (self.names.as_ptr() as *const _, self.names.len());
+        !unsafe { libc::memmem(all, n, part.as_ptr() as *const _, part.len()) }.is_null()
+    }
+
     pub fn name(&self, id: u32) -> &[u8] {
         let e = &self.e[id as usize];
         &self.names[e.name as usize..][..e.name_len as usize]
@@ -310,6 +316,15 @@ fn seal(buf: &mut Vec<u8>, kind: u8, body: impl FnOnce(&mut Vec<u8>)) {
 }
 
 impl Journal {
+    /// Сколько ещё не записано.
+    pub fn pending(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn rest(&mut self) {
+        self.buf.shrink_to_fit();
+    }
+
     pub fn open(path: PathBuf, folders: &[String], ix: &mut Index) -> Result<Journal> {
         let data = std::fs::read(&path).unwrap_or_default();
         let file = File::options().create(true).append(true).open(&path)?;
@@ -393,7 +408,7 @@ impl Journal {
         self.file.write_all(&self.buf)?;
         self.size += self.buf.len();
         self.buf.clear();
-        self.buf.shrink_to(1 << 16);
+        self.buf.shrink_to(1 << 17);
         Ok(())
     }
 

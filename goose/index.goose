@@ -41,6 +41,8 @@ var names: u8[>..];
 var table: u32[>..];
 var last_seq: u64 = 0;
 
+// Есть ли такое хоть в одном имени: куда быстрее, чем спрашивать каждое.
+fn names_have(part: const u8[:]) -> bool { find(names, part) >= 0 }
 fn name_of(id: u32) -> const u8[:] {
     let e .= ents[id];
     return names[e.name..e.name + e.name_len];

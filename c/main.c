@@ -30,11 +30,13 @@ static void put_status(Buf *out) {
     struct { u32 files, need, errors, conflicts; } rows[nfolders];
     memset(rows, 0, sizeof rows);
     Buf copies = { 0 };
-    for (u32 id = nfolders; id < nents; id++) {
+    bool conflicts = names_have(".sync-conflict-");
+    // Соседи обычно из одного каталога.
+    for (u32 id = nfolders, up = NIL, f = 0; id < nents; id++) {
         if (ents[id].state != LIVE || ents[id].kind == K_DIR) continue;
-        u32 f = root_of(id);
+        if (ents[id].parent != up) up = ents[id].parent, f = root_of(id);
         rows[f].files++;
-        if (!strstr(name_of(id), ".sync-conflict-")) continue;
+        if (!conflicts || !strstr(name_of(id), ".sync-conflict-")) continue;
         rows[f].conflicts++;
         put32(&copies, id);
     }
@@ -250,6 +252,10 @@ static _Noreturn void run(int ctl) {
                 f->stopped = false;
             }
             retry_failed();
+            rest_scan();
+            rest_pull();
+            rest_net();
+            if (!jbuf.len) give_back(jbuf.p);
         }
         if (now >= next_scan || rescan) {
             next_scan = now + RESCAN;

@@ -425,19 +425,16 @@ static i64 start(Need *d) {
 }
 
 static i64 fill_temp(int fd, const Need *d) {
-    if (d->src != NIL) {
-        int old = open_same(d->src);
-        if (old < 0) return old;
-        i64 r = copy_data(old, fd, min(d->src_m.size, d->m.size));
-        Meta m;
-        if (!r && (stat_fd(old, &m) || !same_meta(m, d->src_m))) {
-            mark_dirty(d->src);
-            r = E_CHANGED;
-        }
-        close(old);
-        if (r) return r;
+    int old = open_same(d->src);
+    if (old < 0) return old;
+    i64 r = copy_data(old, fd, min(d->src_m.size, d->m.size));
+    Meta m;
+    if (!r && (stat_fd(old, &m) || !same_meta(m, d->src_m))) {
+        mark_dirty(d->src);
+        r = E_CHANGED;
     }
-    return R(ftruncate(fd, d->m.size));
+    close(old);
+    return r ? r : R(ftruncate(fd, d->m.size));
 }
 
 static i64 make_temp(Need *d) {
@@ -451,11 +448,16 @@ static i64 make_temp(Need *d) {
         partial.fd = -1;
         return renameat(dir, partial.name, dir, name) < 0 ? -errno : R(ftruncate(temp.fd, d->m.size));
     }
-    unlinkat(dir, name, 0);
-    int fd = R(openat(dir, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    // Режим сразу нужный: пока файл не готов, секретнее, чем потом, он не будет.
+    int flags = O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, fd = R(openat(dir, name, flags, d->m.mode & 0777));
+    if (fd == -EEXIST) {
+        unlinkat(dir, name, 0);
+        fd = R(openat(dir, name, flags, d->m.mode & 0777));
+    }
     if (fd < 0) return fd;
     temp = (Temp){ d - needs, fd };
-    return fill_temp(fd, d);
+    // Без старой копии содержимое придёт целиком.
+    return d->src == NIL ? 0 : fill_temp(fd, d);
 }
 
 void on_data(u32 n, i64 off, const u8 *p, size_t len) {
@@ -470,13 +472,15 @@ void on_data(u32 n, i64 off, const u8 *p, size_t len) {
 }
 
 static i64 arrived(Need *d) {
-    i64 r = set_meta(temp.fd, d->m);
     Meta m;
-    if (!r) r = stat_fd(temp.fd, &m);
+    i64 r = stat_fd(temp.fd, &m);
+    // Содержимое пришло не всё.
+    if (!r && m.size != d->m.size) r = E_PEER;
+    if (!r) r = set_meta(temp.fd, m.mode, d->m);
     if (r) return r;
     d->m.ino = m.ino;
-    // Запись начинается сразу, чтобы fsync пачки не ждал каждый файл отдельно.
-    sync_file_range(temp.fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+    // Большому запись начинаем сразу, пока идут остальные.
+    if (d->m.size > BLOCK) sync_file_range(temp.fd, 0, 0, SYNC_FILE_RANGE_WRITE);
     d->st = READY;
     ready_bytes += d->m.size;
     ready[nready++] = temp;
@@ -526,19 +530,18 @@ void on_content(u32 id, u32 v0, u32 v1, const u8 *p, size_t len) {
         if (e->mtime == d->m.mtime && !(d->m.mode & SWAPPED)) return;
         if (holds(id, p, len)) {
             restamp(d);
-            drop_dir();
             return;
         }
     }
     Temp other = temp; // большой файл мог ещё не кончиться
     temp.fd = -1;
+    d->src = NIL;
     i64 r = make_temp(d);
     if (!r) r = pwrite_all(temp.fd, p, len, 0);
     if (!r) r = arrived(d);
     if (!r) pushed = true;
     drop_temp();
     temp = other;
-    drop_dir();
 }
 
 // Содержимое id обещано запросу, который ещё ждёт ответа.
@@ -567,6 +570,8 @@ static void commit(void) {
     }
     // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
     bool all = n >= SYNCFS_FROM && !syncfs(ready[0].fd);
+    // Иначе fsync ждал бы каждый файл отдельно.
+    for (u32 i = 0; i < n && n > 1 && !all; i++) sync_file_range(ready[i].fd, 0, 0, SYNC_FILE_RANGE_WRITE);
     i64 synced[n + 1];
     for (u32 i = 0; i < n; i++) synced[i] = all ? 0 : R(fsync(ready[i].fd));
     for (u32 i = 0; i < n; i++) {
@@ -612,6 +617,13 @@ static i64 delete(Need *d) {
     if (waiting) return E_WAIT;
     if (unlinkat(dir, name_of(d->id), AT_REMOVEDIR) < 0 && errno != ENOTEMPTY && errno != ENOENT) return -errno;
     return landed(d);
+}
+
+void rest_pull(void) {
+    if (nneeds) return;
+    give_back(needs);
+    give_back(dels);
+    give_back(targets.p);
 }
 
 // Доводит принятое до диска; true, когда не осталось ничего.
