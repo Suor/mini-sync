@@ -467,3 +467,12 @@ def test_lost_journal_and_files_come_back(pair):
     pair.a.start()
     pair.sync(lambda: "new" in names(pair.b))
     assert names(pair.a) == ["from-a", "from-b", "new"]
+
+
+def test_longest_names(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / ("d" * 255) / ("f" * 255), b"1")
+    (a / ("l" * 255)).symlink_to("f" * 255)
+    pair.start()
+    pair.sync(lambda: names(pair.b) == ["d" * 255, "d" * 255 + "/" + "f" * 255, "l" * 255])
+    assert (b / ("d" * 255) / ("f" * 255)).read_bytes() == b"1"
