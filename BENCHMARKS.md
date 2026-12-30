@@ -18,53 +18,59 @@ two runs, Syncthing 2.1.7 also has one of the day before. CPU is seconds of the 
 10 s of Syncthing's last times is its default pause after a change. Its rescan took 2.3 s one day and about a minute the next,
 we did not find out why.
 
-## Six languages
+## Seven versions
 
 2026-12-30, p1. Transfers are on the simulated near and good network below, 18–40 interleaved runs of each version, medians,
 seconds, taken before the CPU optimizations below. C0 is C without any libraries, with its own `_start` and raw system calls.
+ASM is NASM for x86-64, ported from C0 and then optimized, it was measured later and not on the simulated network.
 
-| | Rust | Goose | C | Blood | V | C0 |
-|---|---|---|---|---|---|---|
-| Edit of one file | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 |
-| Edit while 8 MB is in flight | 0.028 | 0.028 | 0.028 | 0.028 | 0.028 | 0.028 |
-| 500 files, 4 MB | 0.126 | 0.127 | 0.131 | 0.127 | 0.127 | 0.120 |
-| 3000 files, 14 MB | 0.39 | 0.39 | 0.40 | 0.39 | 0.40 | 0.40 |
-| New 8 MB file | 0.26 | 0.27 | 0.27 | 0.27 | 0.27 | 0.26 |
-| CPU, 2000 small files, relative | 1.01 | 1.03 | 1.03 | 1.05 | 1.06 | 1.00 |
-| RSS, empty folder | 3.0 MB | 3.4 MB | 2.2 MB | 3.0 MB | 2.8 MB | 0.3 MB |
-| RSS, 30,000 files | 6.2 MB | 6.6 MB | 5.6 MB | 6.3 MB | 6.3 MB | 3.6 MB |
-| RSS right after sending 30,000 files | 7.1 MB | 7.3 MB | 6.5 MB | 7.1 MB | 7.8 MB | 4.2 MB |
-| RSS a minute later | 6.1 MB | 6.4 MB | 5.8 MB | 6.0 MB | 6.1 MB | 3.5 MB |
-| Binary | 659 KB | 267 KB | 101 KB | 386 KB | 228 KB | 135 KB |
+| | Rust | Goose | C | Blood | V | C0 | ASM |
+|---|---|---|---|---|---|---|---|
+| Edit of one file | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 | — |
+| Edit while 8 MB is in flight | 0.028 | 0.028 | 0.028 | 0.028 | 0.028 | 0.028 | — |
+| 500 files, 4 MB | 0.126 | 0.127 | 0.131 | 0.127 | 0.127 | 0.120 | — |
+| 3000 files, 14 MB | 0.39 | 0.39 | 0.40 | 0.39 | 0.40 | 0.40 | — |
+| New 8 MB file | 0.26 | 0.27 | 0.27 | 0.27 | 0.27 | 0.26 | — |
+| CPU, 2000 small files, relative | 1.01 | 1.03 | 1.03 | 1.05 | 1.06 | 1.00 | 0.90 |
+| RSS, empty folder | 3.0 MB | 3.4 MB | 2.2 MB | 3.0 MB | 2.8 MB | 0.3 MB | 0.2 MB |
+| RSS, 30,000 files | 6.2 MB | 6.6 MB | 5.6 MB | 6.3 MB | 6.3 MB | 3.6 MB | 3.2 MB |
+| RSS right after sending 30,000 files | 7.1 MB | 7.3 MB | 6.5 MB | 7.1 MB | 7.8 MB | 4.2 MB | 4.3 MB |
+| RSS a minute later | 6.1 MB | 6.4 MB | 5.8 MB | 6.0 MB | 6.1 MB | 3.5 MB | 3.3 MB |
+| Binary | 659 KB | 267 KB | 101 KB | 386 KB | 228 KB | 135 KB | 121 KB |
 
 CPU is of both sides together, folders in memory, 13 interleaved runs on a busy machine: each run is compared to its own
 average, then medians are. Almost all of it is spent in the kernel, so the language hardly shows. C0 was 8–24% ahead until
 its tricks were ported to the rest: fewer system calls for each file, no extra copies, buffers returned when idle. Rust gained
 the most, it also used to open the directory anew for each received file.
 
+A batch of new files on a real disk, 30 of 3 KB each on btrfs: 45 ms in ASM (quartiles 34–100) against 198 ms in C0 (170–303),
+120 batches of each. Rust, Goose, C, Blood and V are like C0, 168–197 ms in 20–60 batches. ASM asks the disk to sync all
+files of a batch at once through `io_uring`, the others wait for them one by one.
+
 Code without comments and blank lines. Statements are counted approximately, model tokens are an estimate for the whole source.
 
-| | Rust | Goose | C | Blood | V | C0 |
-|---|---|---|---|---|---|---|
-| Lines | 2881 | 2954 | 2789 | 2957 | 4398 | 3420 |
-| Words | 11,693 | 15,417 | 14,342 | 16,036 | 16,204 | 19,280 |
-| Characters | 82,354 | 83,612 | 85,259 | 93,556 | 92,803 | 112,341 |
-| Functions | 172 | 228 | 222 | 269 | 320 | 326 |
-| Statements | 1881 | 2498 | 2266 | 2464 | 2807 | 2762 |
-| Model tokens, with comments | 51,000 | 49,000 | 52,000 | 59,000 | 58,000 | 71,000 |
+| | Rust | Goose | C | Blood | V | C0 | ASM |
+|---|---|---|---|---|---|---|---|
+| Lines | 2881 | 2954 | 2789 | 2957 | 4398 | 3420 | 9606 |
+| Words | 11,693 | 15,417 | 14,342 | 16,036 | 16,204 | 19,280 | 29,441 |
+| Characters | 82,354 | 83,612 | 85,259 | 93,556 | 92,803 | 112,341 | 163,940 |
+| Functions | 172 | 228 | 222 | 269 | 320 | 326 | — |
+| Statements | 1881 | 2498 | 2266 | 2464 | 2807 | 2762 | — |
+| Model tokens, with comments | 51,000 | 49,000 | 52,000 | 59,000 | 58,000 | 71,000 | 120,000 |
 
 Goose, Blood and V include a layer of system calls in C, 260 lines or so. `v fmt` puts every short `if` on three lines.
 
 Writing each with Claude Opus 5.6, until the tests passed for the first time:
 
-| | Rust | Goose | C | Blood | V |
-|---|---|---|---|---|---|
-| Minutes | 10 | 10 | 6 | 11 | 10 |
-| Tokens written | 72,000 | 62,000 | 52,000 | 85,000 | 74,000 |
+| | Rust | Goose | C | Blood | V | ASM |
+|---|---|---|---|---|---|---|
+| Minutes | 10 | 10 | 6 | 11 | 10 | 26 |
+| Tokens written | 72,000 | 62,000 | 52,000 | 85,000 | 74,000 | 189,000 |
 
 Rust was the first, the design took another 10 minutes and 31,000 tokens. The rest are ports, with learning the language
 included for Goose, Blood and V. C0 grew out of C step by step, in 50 minutes and 101,000 tokens along with its own
-optimizations and measurements.
+optimizations and measurements. ASM is a port of C0. Optimizing it took another 110 minutes, mostly of tests and
+measurements, and 148,000 tokens, and added 468 lines.
 
 ## Four simulated networks
 

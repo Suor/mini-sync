@@ -10,8 +10,8 @@ jobs:
     strategy:
       matrix:
         include:
-          - {arch: x86_64, runner: ubuntu-24.04}
-          - {arch: aarch64, runner: ubuntu-24.04-arm}
+          - {arch: x86_64, runner: ubuntu-24.04, kinds: rust c c0 asm}
+          - {arch: aarch64, runner: ubuntu-24.04-arm, kinds: rust c c0}
     runs-on: ${{ matrix.runner }}
     env:
       TARGET: ${{ matrix.arch }}-unknown-linux-gnu
@@ -24,9 +24,11 @@ jobs:
       - run: rustup update stable && rustup default stable
       - run: cargo build --release --locked --target "$TARGET" --manifest-path rust/Cargo.toml
       - run: make -C c && make -C c0
+      - if: matrix.arch == 'x86_64'
+        run: sudo apt-get install -y nasm && make -C asm
       - run: pipx install pytest
       - name: Test
-        run: RUST_BIN="$PWD/rust/target/$TARGET/release/mini-sync" KINDS="rust c c0" test/run
+        run: RUST_BIN="$PWD/rust/target/$TARGET/release/mini-sync" KINDS="${{ matrix.kinds }}" test/run
       - name: Pack
         run: |
           cp rust/target/$TARGET/release/mini-sync .
