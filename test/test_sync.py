@@ -277,7 +277,8 @@ def test_file_stays_if_its_copy_cannot_be_kept(pair):
     os.remove(a / deleted)
     pair.a.start(), pair.b.start()
     until(lambda: "errors=2" in pair.b.ctl("status"))
-    assert {n: v[2] for n, v in pair.b.tree().items()} == {edited: b"older edit", deleted: b"base"}
+    # При повторе ненадолго появляется временный файл.
+    until(lambda: {n: v[2] for n, v in pair.b.tree().items()} == {edited: b"older edit", deleted: b"base"})
 
 
 def test_killed_mid_transfer(pair):
