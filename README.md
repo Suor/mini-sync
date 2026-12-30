@@ -8,7 +8,7 @@ and in x86-64 assembly. All nine do the same, share the config and the protocol,
 released, the others are kept for comparison.
 
 An edited file arrives 10 or more times faster than with Syncthing or Mutagen, on a good network hundreds of times. It takes
-13 to 22 times less memory. With many files it takes 20 to 70 times less CPU than Syncthing and 3 to 5 times less than
+18 to 30 times less memory. With many files it takes 20 to 70 times less CPU than Syncthing and 3 to 5 times less than
 Mutagen, see [Measurements](#measurements).
 
 ## Installing
@@ -127,22 +127,22 @@ measures speed, CPU and memory.
 
 ## Measurements
 
-Simulated networks, seconds, medians. Syncthing waits 10 s after a change by default, here it is cut to 1 s.
+Simulated networks, seconds, medians; CPU is seconds of both sides. Syncthing waits 10 s after a change by default, here it is
+cut to 1 s.
 
-| | Rust | Goose | C | Syncthing | Mutagen |
-|---|---|---|---|---|---|
-| Near, good: one edit | 0.006 | 0.006 | 0.006 | 2.27 | 5.95 |
-| Near, good: 8 MB file | 0.27 | 0.27 | 0.27 | 2.52 | 6.22 |
-| Near, good: git commit | 1.01 | 1.01 | 1.01 | 2.31 | 5.24 |
-| Near, poor: one edit | 0.018 | 0.019 | 0.019 | 2.29 | 5.84 |
-| Near, poor: 8 MB file | 3.74 | 3.71 | 3.79 | 7.26 | 12.2 |
-| Far, good: one edit | 0.16 | 0.16 | 0.16 | 2.72 | 6.01 |
-| Far, good: 8 MB file | 2.18 | 2.18 | 2.18 | 6.18 | 10.8 |
-| Far, poor: one edit | 0.18 | 0.18 | 0.18 | 2.76 | 2.50 |
-| Far, poor: 8 MB file | 8.53 | 8.38 | 8.35 | 58.5 | 102 |
-| CPU for a first sync of 1500 files, both sides | 0.6–0.7 | 0.5 | 0.5–0.7 | 46.4 | 2.5–2.7 |
-| CPU for 500 files, both sides | 0.03 | 0.03 | 0.03 | 1.14 | 0.13 |
-| RSS, 10,000 files | 7 MB | 7 MB | 7 MB | 155 MB | 92 MB |
+| | Edit, near good | Edit, far good | Edit, far poor | 8&nbsp;MB, near good | 8&nbsp;MB, near poor | 8&nbsp;MB, far good | 8&nbsp;MB, far poor | Git commit | CPU, 3000 files | RSS, MB, 10k files |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Rust | 0.006 | 0.16 | 0.18 | 0.26 | 3.82 | 2.16 | 8.44 | 1.03 | 0.10 | 4.9 |
+| Goose | 0.006 | 0.16 | 0.18 | 0.27 | 3.95 | 2.16 | 8.45 | 1.03 | 0.10 | 5.6 |
+| C | 0.006 | 0.16 | 0.18 | 0.26 | 3.71 | 2.16 | 8.69 | 1.03 | 0.10 | 4.7 |
+| C++26 | 0.006 | 0.16 | 0.18 | 0.27 | 3.74 | 2.16 | 8.56 | 1.03 | 0.09 | 6.9 |
+| Zig | 0.006 | 0.16 | 0.18 | 0.26 | 3.87 | 2.16 | 8.06 | 1.03 | 0.09 | 2.7 |
+| Blood | 0.006 | 0.16 | 0.18 | 0.26 | 3.73 | 2.16 | 8.19 | 1.03 | 0.10 | 5.6 |
+| V | 0.006 | 0.16 | 0.18 | 0.26 | 3.83 | 2.16 | 8.07 | 1.03 | 0.10 | 6.5 |
+| C, no libraries | 0.006 | 0.16 | 0.18 | 0.26 | 3.74 | 2.16 | 8.31 | 1.03 | 0.10 | 2.6 |
+| Assembly | 0.006 | 0.16 | 0.18 | 0.26 | 3.81 | 2.16 | 8.43 | 1.03 | 0.08 | 2.6 |
+| Syncthing | 2.27 | 2.72 | 2.76 | 2.52 | 7.26 | 6.18 | 58.5 | 2.31 | 4.59 | 155 |
+| Mutagen | 5.95 | 6.01 | 2.50 | 6.22 | 12.2 | 10.8 | 102 | 5.24 | 0.38 | 92 |
 
 Good is 300 Mbit/s near and 50 far with no loss, poor is 20 and 10 Mbit/s with 1% and 2% of packets lost; far is 300 ms away.
 All versions are equally fast, see [Nine versions](BENCHMARKS.md#nine-versions) for what differs.

@@ -20,30 +20,40 @@ we did not find out why.
 
 ## Nine versions
 
-2026-12-30, p1. Transfers are on the simulated near and good network below, 18–40 interleaved runs of each version, medians,
-seconds, taken before the CPU optimizations below. C0 is C without any libraries, with its own `_start` and raw system calls.
-ASM is NASM for x86-64, ported from C0 and then optimized, it was measured later and not on the simulated network.
-Neither were C++ and Zig. C++ is C++26 with modules and reflection, built with GCC 16, its RSS includes 2 MB or so of its
-libraries. Zig goes without libc and is built with `ReleaseSafe`, bounds and overflows are checked.
+2026-12-30, p1. Transfers are on the simulated networks below, near and good unless said otherwise. Seconds, medians of 12–57
+interleaved runs of each version there and of 28–110 on the other three. Versions differ by a few percent, almost everywhere it
+is noise. C0 is C without any libraries, with its own `_start` and raw system calls. ASM is NASM for x86-64, ported from C0 and
+then optimized. C++ is C++26 with modules and reflection, built with GCC 16, its RSS includes 2 MB or so of its libraries. Zig
+goes without libc and is built with `ReleaseSafe`, bounds and overflows are checked.
 
 | | Rust | Goose | C | Blood | V | C0 | ASM | C++ | Zig |
 |---|---|---|---|---|---|---|---|---|---|
-| Edit of one file | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 | — | — | — |
-| Edit while 8 MB is in flight | 0.028 | 0.028 | 0.028 | 0.028 | 0.028 | 0.028 | — | — | — |
-| 500 files, 4 MB | 0.126 | 0.127 | 0.131 | 0.127 | 0.127 | 0.120 | — | — | — |
-| 3000 files, 14 MB | 0.39 | 0.39 | 0.40 | 0.39 | 0.40 | 0.40 | — | — | — |
-| New 8 MB file | 0.26 | 0.27 | 0.27 | 0.27 | 0.27 | 0.26 | — | — | — |
+| Edit of one file | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 | 0.006 |
+| Edit while 8 MB is in flight | 0.031 | 0.028 | 0.028 | 0.028 | 0.028 | 0.028 | 0.028 | 0.029 | 0.031 |
+| 500 files, 4 MB | 0.13 | 0.12 | 0.12 | 0.12 | 0.12 | 0.13 | 0.12 | 0.12 | 0.13 |
+| 3000 files, 14 MB | 0.40 | 0.39 | 0.38 | 0.39 | 0.40 | 0.40 | 0.40 | 0.39 | 0.40 |
+| New 8 MB file | 0.26 | 0.27 | 0.26 | 0.26 | 0.26 | 0.26 | 0.26 | 0.27 | 0.26 |
+| Git commit | 1.03 | 1.03 | 1.03 | 1.03 | 1.03 | 1.03 | 1.03 | 1.03 | 1.03 |
+| Near, poor: edit of one file | 0.019 | 0.018 | 0.019 | 0.019 | 0.018 | 0.019 | 0.019 | 0.018 | 0.018 |
+| Near, poor: new 8 MB file | 3.82 | 3.95 | 3.71 | 3.73 | 3.83 | 3.74 | 3.81 | 3.74 | 3.87 |
+| Far, good: edit of one file | 0.16 | 0.16 | 0.16 | 0.16 | 0.16 | 0.16 | 0.16 | 0.16 | 0.16 |
+| Far, good: new 8 MB file | 2.16 | 2.16 | 2.16 | 2.16 | 2.16 | 2.16 | 2.16 | 2.16 | 2.16 |
+| Far, poor: edit of one file | 0.18 | 0.18 | 0.18 | 0.18 | 0.18 | 0.18 | 0.18 | 0.18 | 0.18 |
+| Far, poor: new 8 MB file | 8.44 | 8.45 | 8.69 | 8.19 | 8.07 | 8.31 | 8.43 | 8.56 | 8.06 |
+| CPU, 3000 files, 14 MB | 0.101 | 0.098 | 0.095 | 0.099 | 0.096 | 0.096 | 0.079 | 0.094 | 0.093 |
 | CPU, 2000 small files, relative | 1.01 | 1.03 | 1.03 | 1.05 | 1.06 | 1.00 | 0.90 | 1.05 | 1.09 |
 | RSS, empty folder | 3.0 MB | 3.4 MB | 2.2 MB | 3.0 MB | 2.8 MB | 0.3 MB | 0.2 MB | 4.4 MB | 0.4 MB |
+| RSS, 10,000 files | 4.9 MB | 5.6 MB | 4.7 MB | 5.6 MB | 6.5 MB | 2.6 MB | 2.6 MB | 6.9 MB | 2.7 MB |
 | RSS, 30,000 files | 6.2 MB | 6.6 MB | 5.6 MB | 6.3 MB | 6.3 MB | 3.6 MB | 3.2 MB | 7.6 MB | 3.4 MB |
 | RSS right after sending 30,000 files | 7.1 MB | 7.3 MB | 6.5 MB | 7.1 MB | 7.8 MB | 4.2 MB | 4.3 MB | 8.4 MB | 4.1 MB |
 | RSS a minute later | 6.1 MB | 6.4 MB | 5.8 MB | 6.0 MB | 6.1 MB | 3.5 MB | 3.3 MB | 7.7 MB | 3.5 MB |
 | Binary | 682 KB | 272 KB | 105 KB | 404 KB | 233 KB | 139 KB | 126 KB | 383 KB | 245 KB |
 
-CPU is of both sides together, folders in memory, 13 interleaved runs on a busy machine: each run is compared to its own
-average, then medians are. Almost all of it is spent in the kernel, so the language hardly shows. C0 was 8–24% ahead until
-its tricks were ported to the rest: fewer system calls for each file, no extra copies, buffers returned when idle. Rust gained
-the most, it also used to open the directory anew for each received file.
+RSS with 10,000 files, 263 MB, is right after they were received, of the larger side. CPU is of both sides together, folders in
+memory. The relative one is of 13 interleaved runs on a busy machine: each run is compared to its own average, then medians are.
+Almost all of it is spent in the kernel, so the language hardly shows. C0 was 8–24% ahead until its tricks were ported to the
+rest: fewer system calls for each file, no extra copies, buffers returned when idle. Rust gained the most, it also used to open
+the directory anew for each received file.
 
 A batch of 30 new files, 3 KB each, on a real disk with btrfs takes 60–87 ms in all versions, medians of 32 interleaved batches,
 and took 260 ms before. All files of a batch are synced to the disk at once through `io_uring`, not one after another. ASM did
