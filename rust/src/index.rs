@@ -2,6 +2,7 @@
 use crate::sys::{DIR, FILE, LINK, Meta, SWAPPED};
 use std::fs::File;
 use std::io::{Error, Result, Write};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use xxhash_rust::xxh64::xxh64;
 
@@ -302,6 +303,8 @@ pub struct Journal {
     pub peer_seq: u64,
     /// Хеш папок и правил, при которых он применялся.
     pub rules: u64,
+    /// Загрузка системы, при которой журнал пишется.
+    boot: u64,
 }
 
 fn seal(buf: &mut Vec<u8>, kind: u8, body: impl FnOnce(&mut Vec<u8>)) {
@@ -328,8 +331,9 @@ impl Journal {
     pub fn open(path: PathBuf, folders: &[String], ix: &mut Index) -> Result<Journal> {
         let data = std::fs::read(&path).unwrap_or_default();
         let file = File::options().create(true).append(true).open(&path)?;
-        let (epoch, base) = (crate::sys::now_ns() as u64, data.len());
-        let mut j = Journal { path, file, buf: vec![], size: 0, base, epoch, peer_epoch: 0, peer_seq: 0, rules: 0 };
+        let boot = xxh64(&std::fs::read("/proc/sys/kernel/random/boot_id").unwrap_or_default(), 0);
+        let mut j = Journal { path, file, buf: vec![], size: 0, base: data.len(), epoch: 0, peer_epoch: 0, peer_seq: 0, rules: 0, boot };
+        let mut written = 0;
         // Номера папок в журнале — от того запуска, который его писал.
         let mut names: Vec<Option<u32>> = vec![];
         let mut r = Reader(data.strip_prefix(MAGIC).unwrap_or(b""));
@@ -341,7 +345,7 @@ impl Journal {
             }
             let mut b = Reader(&body[1..]);
             match body[0] {
-                b'H' => (j.epoch, j.rules) = (b.u64()?, b.u64()?),
+                b'H' => (j.epoch, j.rules, written) = (b.u64()?, b.u64()?, b.u64().unwrap_or(0)),
                 b'S' => (j.peer_epoch, j.peer_seq) = (b.u64()?, b.u64()?),
                 b'F' => names.push(folders.iter().position(|f| f.as_bytes() == b.0).map(|i| i as u32)),
                 _ => {
@@ -356,6 +360,11 @@ impl Journal {
                     (e.ver, e.seq) = (rec.ver, rec.seq);
                 }
             }
+        }
+        // Обрыв питания мог забрать хвост журнала: номера пошли бы заново, а пир такие уже видел.
+        if written != boot {
+            j.epoch = crate::sys::now_ns() as u64;
+            j.head();
         }
         // Номера папок и обрыв в хвосте чинит перезапись, дописывать поверх нельзя.
         j.size = data.len();
@@ -373,10 +382,11 @@ impl Journal {
     }
 
     fn head(&mut self) {
-        let (epoch, rules) = (self.epoch, self.rules);
+        let (epoch, rules, boot) = (self.epoch, self.rules, self.boot);
         seal(&mut self.buf, b'H', |b| {
             b.extend(epoch.to_le_bytes());
             b.extend(rules.to_le_bytes());
+            b.extend(boot.to_le_bytes());
         });
     }
 
@@ -436,7 +446,8 @@ impl Journal {
             }
         }
         self.flush()?;
-        self.file.sync_all()?;
+        // Имена всего, что в журнале, должны попасть на диск раньше него: иначе после обрыва пропажа сошла бы за удаление.
+        crate::sys::check(unsafe { libc::syncfs(self.file.as_raw_fd()) })?;
         self.base = self.size;
         std::fs::rename(&tmp, &self.path)
     }

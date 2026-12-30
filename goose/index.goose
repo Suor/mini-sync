@@ -208,6 +208,8 @@ var peer_epoch: u64 = 0;
 var peer_seq: u64 = 0;
 // Хеш папок и правил, при которых он применялся.
 var rules_hash: u64 = 0;
+// Загрузка системы, при которой журнал пишется.
+var boot: u64 = 0;
 
 fn seal<F>(kind: u8) {
     let at = jbuf.len;
@@ -220,7 +222,7 @@ fn seal<F>(kind: u8) {
 }
 
 fn log_entry(id: u32) { seal('E') { encode(jbuf, id); put64(jbuf, ents[id].ino); }; }
-fn log_head() { seal('H') { put64(jbuf, epoch); put64(jbuf, rules_hash); }; }
+fn log_head() { seal('H') { put64(jbuf, epoch); put64(jbuf, rules_hash); put64(jbuf, boot); }; }
 fn log_mark() { seal('S') { put64(jbuf, peer_epoch); put64(jbuf, peer_seq); }; }
 
 fn set_seen(of: u64, seq: u64) {
@@ -267,7 +269,8 @@ fn compact(roots: const u8[:][:], acked: u64) {
         if jbuf.len > 1 << 20 { save(); }
     }
     save();
-    if ms_fsync(jfd) < 0 || !rename_file(tmp, jpath) { die("cannot write the journal"); }
+    // Имена всего, что в журнале, должны попасть на диск раньше него: иначе после обрыва пропажа сошла бы за удаление.
+    if ms_syncfs(jfd) < 0 || !rename_file(tmp, jpath) { die("cannot write the journal"); }
     jbase = jsize;
 }
 
@@ -275,8 +278,11 @@ fn bloated() -> bool { jsize > jbase * 2 + (16 << 20) }
 
 fn open_journal(roots: const u8[:][:]) {
     var data: u8[>..] = [];
+    read_file("/proc/sys/kernel/random/boot_id", data);
+    boot = xxh64(data, 0);
+    data.clear();
     read_file(jpath, data);
-    epoch = ms_now() as! u64;
+    var written: u64 = 0;
     // Номера папок в журнале — от того запуска, который его писал.
     var map: i64[>..] = [];
     var live = 0;
@@ -289,7 +295,7 @@ fn open_journal(roots: const u8[:][:]) {
         if c.bad || len == 0 || xxh64(body, 0) & 0xffffffff != sum { torn = true; break; }
         var b = Cur { b: body[1..] };
         match body[0] {
-            'H' => { epoch = get64(b); rules_hash = get64(b); },
+            'H' => { epoch = get64(b); rules_hash = get64(b); written = if left(b) > 0 { get64(b) } else { 0 }; },
             'S' => { peer_epoch = get64(b); peer_seq = get64(b); },
             'F' => { map.push(position(roots, body[1..])); },
             _ => {
@@ -311,9 +317,12 @@ fn open_journal(roots: const u8[:][:]) {
     jbase = data.len;
     var same = map.len == roots.len;
     for r, i in map { if r != i { same = false; } }
+    // Обрыв питания мог забрать хвост журнала: номера пошли бы заново, а пир такие уже видел.
+    if written != boot { epoch = ms_now() as! u64; }
     // Номера папок и обрыв в хвосте чинит перезапись, дописывать поверх нельзя.
     if torn || !same || live * 2 < data.len { compact(roots, 0); return; }
     let fd = ms_append(jpath);
     if fd < 0 { die("cannot open the journal"); }
     jfd = fd as! i32;
+    if written != boot { log_head(); }
 }

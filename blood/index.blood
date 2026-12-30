@@ -212,6 +212,8 @@ struct Journal {
     peer_seq: u64 = 0
     /// Хеш папок и правил, при которых он применялся.
     rules_hash: u64 = 0
+    /// Загрузка системы, при которой журнал пишется.
+    boot: u64 = 0
 }
 
 fn Journal.open_rec(mut j: Journal, kind: u8) -> u64 {
@@ -240,7 +242,13 @@ fn Journal.pair(mut j: Journal, kind: u8, a: u64, b: u64) {
     j.buf.push_u64_le(b)
     j.close_rec(at)
 }
-fn Journal.head(mut j: Journal) { j.pair('H', j.epoch, j.rules_hash) }
+fn Journal.head(mut j: Journal) {
+    let at = j.open_rec('H')
+    j.buf.push_u64_le(j.epoch)
+    j.buf.push_u64_le(j.rules_hash)
+    j.buf.push_u64_le(j.boot)
+    j.close_rec(at)
+}
 fn Journal.mark(mut j: Journal) { j.pair('S', j.peer_epoch, j.peer_seq) }
 
 fn Journal.set_seen(mut j: Journal, of: u64, seq: u64) {
@@ -297,7 +305,8 @@ fn Journal.compact(mut j: Journal, ix: Index, folders: Vec<Folder>, acked: u64) 
         if j.buf.len() > 1 << 20 { j.save() }
     }
     j.save()
-    if Sys.fsync(j.fd) < 0 || Sys.rename(CWD, tmp, CWD, j.path, 0) < 0 { die("cannot write the journal") }
+    // Имена всего, что в журнале, должны попасть на диск раньше него: иначе после обрыва пропажа сошла бы за удаление.
+    if Sys.syncfs(j.fd) < 0 || Sys.rename(CWD, tmp, CWD, j.path, 0) < 0 { die("cannot write the journal") }
     j.base = j.size
 }
 
@@ -305,8 +314,11 @@ fn Journal.bloated(j: Journal) -> bool { j.size > j.base * 2 + (16 << 20) }
 
 fn Journal.open(mut j: Journal, mut ix: Index, folders: Vec<Folder>) needs { Sys } {
     let data: Vec<u8> = []
+    let _ = try read_file("/proc/sys/kernel/random/boot_id", mut data)
+    j.boot = std.hash.xxh64(data, 0)
+    data.clear()
     let _ = try read_file(j.path, mut data)
-    j.epoch = Sys.now().to_u64()
+    let written: u64 = 0
     // Номера папок в журнале — от того запуска, который его писал.
     let map: Vec<Option<u64>> = []
     let live: u64 = 0
@@ -325,6 +337,7 @@ fn Journal.open(mut j: Journal, mut ix: Index, folders: Vec<Folder>) needs { Sys
             'H' => {
                 j.epoch = b.u64()
                 j.rules_hash = b.u64()
+                written = if b.left() > 0 { b.u64() } else { 0 }
             }
             'S' => {
                 j.peer_epoch = b.u64()
@@ -350,6 +363,9 @@ fn Journal.open(mut j: Journal, mut ix: Index, folders: Vec<Folder>) needs { Sys
     j.base = data.len()
     let same = map.len() == folders.len()
     for i in 0..map.len() { if !(map[i] is .Some(k) && k == i) { same = false } }
+    // Обрыв питания мог забрать хвост журнала: номера пошли бы заново, а пир такие уже видел.
+    if written != j.boot { j.epoch = Sys.now().to_u64() }
     // Номера папок и обрыв в хвосте чинит перезапись, дописывать поверх нельзя.
     if torn || !same || live * 2 < data.len() { j.compact(ix, folders, 0) } else { j.open_for_append(j.path) }
+    if written != j.boot { j.head() }
 }

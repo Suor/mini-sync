@@ -175,6 +175,8 @@ u64 epoch;
 u64 peer_epoch, peer_seq;
 // Хеш папок и правил, при которых он применялся.
 static u64 rules_hash;
+// Загрузка системы, при которой журнал пишется.
+static u64 boot;
 
 static size_t seal(u8 kind) {
     size_t at = jbuf.len;
@@ -191,6 +193,13 @@ static void log_pair(u8 kind, u64 a, u64 b) {
     size_t at = seal(kind);
     put64(&jbuf, a);
     put64(&jbuf, b);
+    sealed(at);
+}
+static void log_head(void) {
+    size_t at = seal('H');
+    put64(&jbuf, epoch);
+    put64(&jbuf, rules_hash);
+    put64(&jbuf, boot);
     sealed(at);
 }
 void log_entry(u32 id) {
@@ -211,7 +220,7 @@ void set_seen(u64 of, u64 seq) {
 void set_rules_hash(u64 h) {
     if (h == rules_hash) return;
     rules_hash = h;
-    log_pair('H', epoch, h);
+    log_head();
     set_seen(0, 0);
 }
 
@@ -239,7 +248,7 @@ void compact(u64 acked) {
     jbuf.len = 0;
     jsize = 0;
     put(&jbuf, MAGIC, strlen(MAGIC));
-    log_pair('H', epoch, rules_hash);
+    log_head();
     log_pair('S', peer_epoch, peer_seq);
     for (u32 f = 0; f < nfolders; f++) {
         size_t at = seal('F');
@@ -254,7 +263,8 @@ void compact(u64 acked) {
         if (jbuf.len > 1 << 20) save();
     }
     save();
-    if (fsync(jfd) < 0 || rename(tmp, jpath) < 0) die("cannot write the journal: %m");
+    // Имена всего, что в журнале, должны попасть на диск раньше него: иначе после обрыва пропажа сошла бы за удаление.
+    if (syncfs(jfd) < 0 || rename(tmp, jpath) < 0) die("cannot write the journal: %m");
     jbase = jsize;
 }
 
@@ -263,8 +273,11 @@ bool bloated(void) { return jsize > jbase * 2 + (16 << 20); }
 void open_journal(const char *path) {
     jpath = path;
     Buf data = { 0 };
+    read_file("/proc/sys/kernel/random/boot_id", &data);
+    boot = xxh64(data.p, data.len, 0);
+    data.len = 0;
     read_file(path, &data);
-    epoch = now_ns();
+    u64 written = 0;
     // Номера папок в журнале — от того запуска, который его писал.
     static i64 map[1 << 16];
     u32 nmap = 0;
@@ -280,6 +293,7 @@ void open_journal(const char *path) {
         if (*body == 'H') {
             epoch = get64(&b);
             rules_hash = get64(&b);
+            written = left(&b) ? get64(&b) : 0;
         } else if (*body == 'S') {
             peer_epoch = get64(&b);
             peer_seq = get64(&b);
@@ -303,7 +317,10 @@ void open_journal(const char *path) {
     }
     jsize = jbase = data.len;
     free_buf(&data);
+    // Обрыв питания мог забрать хвост журнала: номера пошли бы заново, а пир такие уже видел.
+    if (written != boot) epoch = now_ns();
     // Номера папок и обрыв в хвосте чинит перезапись, дописывать поверх нельзя.
     if (torn || !same || nmap != nfolders || live * 2 < jsize) compact(0);
     else jfd = append_to(path);
+    if (written != boot) log_head();
 }

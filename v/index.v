@@ -287,6 +287,7 @@ mut:
 	peer_epoch u64 // чей индекс и до какого номера уже применён
 	peer_seq   u64
 	rules_hash u64 // хеш папок и правил, при которых он применялся
+	boot       u64 // загрузка системы, при которой журнал пишется
 }
 
 fn (mut j Journal) open_rec(kind u8) int {
@@ -317,7 +318,11 @@ fn (mut j Journal) pair(kind u8, a u64, b u64) {
 }
 
 fn (mut j Journal) head() {
-	j.pair(`H`, j.epoch, j.rules_hash)
+	at := j.open_rec(`H`)
+	put64(mut j.buf, j.epoch)
+	put64(mut j.buf, j.rules_hash)
+	put64(mut j.buf, j.boot)
+	j.close_rec(at)
 }
 
 fn (mut j Journal) mark() {
@@ -389,7 +394,8 @@ fn (mut j Journal) compact(x &Index, folders []Folder, acked u64) {
 		}
 	}
 	j.save()
-	if sys_fsync(j.fd) < 0 || sys_rename(cwd, tmp, cwd, j.path, 0) < 0 {
+	// Имена всего, что в журнале, должны попасть на диск раньше него: иначе после обрыва пропажа сошла бы за удаление.
+	if sys_syncfs(j.fd) < 0 || sys_rename(cwd, tmp, cwd, j.path, 0) < 0 {
 		die('cannot write the journal')
 	}
 	unsafe { tmp.free() }
@@ -405,9 +411,12 @@ fn (mut j Journal) open(mut x Index, folders []Folder) {
 	defer {
 		unsafe { data.free() }
 	}
+	read_file('/proc/sys/kernel/random/boot_id', mut data)
+	j.boot = xxh64(bytes_of(data), 0)
+	data.clear()
 	read_file(j.path, mut data)
 	text := bytes_of(data)
-	j.epoch = u64(sys_now())
+	mut written := u64(0)
 	// Номера папок в журнале — от того запуска, который его писал.
 	mut map_ := growing[int](16)
 	defer {
@@ -429,6 +438,7 @@ fn (mut j Journal) open(mut x Index, folders []Folder) {
 			`H` {
 				j.epoch = b.u64()
 				j.rules_hash = b.u64()
+				written = if b.left() > 0 { b.u64() } else { 0 }
 			}
 			`S` {
 				j.peer_epoch = b.u64()
@@ -468,6 +478,10 @@ fn (mut j Journal) open(mut x Index, folders []Folder) {
 			same = false
 		}
 	}
+	// Обрыв питания мог забрать хвост журнала: номера пошли бы заново, а пир такие уже видел.
+	if written != j.boot {
+		j.epoch = u64(sys_now())
+	}
 	// Номера папок и обрыв в хвосте чинит перезапись, дописывать поверх нельзя.
 	if torn || !same || live * 2 < data.len {
 		j.compact(x, folders, 0)
@@ -478,4 +492,7 @@ fn (mut j Journal) open(mut x Index, folders []Folder) {
 		die('cannot open the journal')
 	}
 	j.fd = int(fd)
+	if written != j.boot {
+		j.head()
+	}
 }

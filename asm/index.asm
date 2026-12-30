@@ -515,6 +515,7 @@ epoch: resq 1
 peer_epoch: resq 1
 peer_seq: resq 1
 rules_hash: resq 1              ; хеш папок и правил, при которых он применялся
+boot: resq 1                    ; загрузка системы, при которой журнал пишется
 journal_folders: resd 1 << 16   ; номера папок в журнале — от того запуска, который его писал
 
 section .text
@@ -552,6 +553,17 @@ proc log_pair, rbx, r12, r13
     return
 endproc
 
+log_head:
+    push rbx
+    invoke seal, 'H'
+    mov rbx, rax
+    invoke put64, &jbuf, [epoch]
+    invoke put64, rdi, [rules_hash]
+    invoke put64, rdi, [boot]
+    invoke sealed, rbx
+    pop rbx
+    ret
+
 ; log_entry(номер)
 proc log_entry, rbx, r12
     mov r12, rdi
@@ -584,8 +596,7 @@ set_rules_hash:
     cmp rdi, [rules_hash]
     je .done
     mov [rules_hash], rdi
-    mov rdx, rdi
-    invoke log_pair, 'H', [epoch], rdx
+    call log_head
     invoke set_seen, 0, 0
 .done:
     ret
@@ -632,7 +643,7 @@ proc compact, rbx, r12, r13, r14
     mov qword [jbuf + Buf.len], 0
     mov qword [jsize], 0
     invoke put, &jbuf, &magic, MAGIC_LEN
-    invoke log_pair, 'H', [epoch], [rules_hash]
+    call log_head
     invoke log_pair, 'S', [peer_epoch], [peer_seq]
     xor ebx, ebx
 .folder:
@@ -675,7 +686,8 @@ proc compact, rbx, r12, r13, r14
     jmp .entry
 .written:
     call save
-    sys fsync, [jfd]
+    ; Имена всего, что в журнале, должны попасть на диск раньше него: иначе после обрыва пропажа сошла бы за удаление.
+    sys syncfs, [jfd]
     test rax, rax
     js cannot_write
     sys renameat2, AT_FDCWD, &%$new, AT_FDCWD, [jpath], 0
@@ -719,14 +731,18 @@ proc open_journal, rbx, r12, r13, r14, r15
     local %$rec, Rec_size
     local %$live                ; сколько байт журнала ещё нужно
     local %$broken              ; обрыв или другие номера папок
+    local %$written             ; при какой загрузке журнал писался
     frame
     mov [jpath], rdi
     mov qword [%$data + Buf.p], 0
     mov qword [%$data + Buf.len], 0
-    invoke read_file, rdi, &%$data
-    call now_ns
-    mov [epoch], rax
+    invoke read_file, "/proc/sys/kernel/random/boot_id", &%$data
+    invoke xxh64, [%$data + Buf.p], [%$data + Buf.len], 0
+    mov [boot], rax
+    mov qword [%$data + Buf.len], 0
+    invoke read_file, [jpath], &%$data
     xor r13d, r13d              ; r13 — сколько папок в журнале
+    mov [%$written], r13
     mov [%$live], r13
     mov [%$broken], r13
     mov [%$c + Cur.bad], r13
@@ -814,6 +830,13 @@ proc open_journal, rbx, r12, r13, r14, r15
     mov [epoch], rax
     call get64
     mov [rules_hash], rax
+    xor eax, eax                ; журнал прежних версий кончается раньше
+    mov rcx, [rdi + Cur.p]
+    cmp rcx, [rdi + Cur.end]
+    je .written_at
+    call get64
+.written_at:
+    mov [%$written], rax
     jmp .next
 .seen:
     call get64
@@ -839,6 +862,13 @@ proc open_journal, rbx, r12, r13, r14, r15
     mov [jsize], rbx
     mov [jbase], rbx
     invoke free_buf, &%$data
+    ; Обрыв питания мог забрать хвост журнала: номера пошли бы заново, а пир такие уже видел.
+    mov rax, [boot]
+    cmp rax, [%$written]
+    je .numbered_well
+    call now_ns
+    mov [epoch], rax
+.numbered_well:
     ; Номера папок и обрыв в хвосте чинит перезапись, дописывать поверх нельзя.
     cmp byte [%$broken], 0
     jne .rewrite
@@ -850,6 +880,11 @@ proc open_journal, rbx, r12, r13, r14, r15
     jb .rewrite
     invoke append_to, [jpath]
     mov [jfd], rax
+    mov rax, [boot]
+    cmp rax, [%$written]
+    je .opened
+    call log_head
+.opened:
     return
 .rewrite:
     invoke compact, 0

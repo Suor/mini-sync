@@ -1,6 +1,7 @@
 import os
 import shutil
 import signal
+import struct
 import subprocess
 
 import pytest
@@ -405,3 +406,48 @@ def test_git_dir_keeps_the_pause(pair):
     while_writing(pair.a, lambda: (b / "r/code").exists())
     assert (b / "r/.git/refs/main").read_bytes() == b"old"
     pair.sync(lambda: (b / "r/.git/refs/main").read_bytes() == b"new")
+
+
+def xxh64(data):
+    """Только для записей короче 32 байт и длиной 8n + 1."""
+    mask, p1, p2, p3, p4, p5 = 2**64 - 1, 0x9E3779B185EBCA87, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9, 0x85EBCA77C2B2AE63, 0x27D4EB2F165667C5
+    rot = lambda x, n: (x << n | x >> 64 - n) & mask
+    h = p5 + len(data)
+    for (k,) in struct.iter_unpack("<Q", data[:-1]):
+        h = (rot(h ^ rot(k * p2 & mask, 31) * p1 & mask, 27) * p1 + p4) & mask
+    h = rot(h ^ data[-1] * p5 & mask, 11) * p1 & mask
+    h = (h ^ h >> 33) * p2 & mask
+    h = (h ^ h >> 29) * p3 & mask
+    return h ^ h >> 32
+
+
+def of_another_boot(journal):
+    """Журнал, записанный при другой загрузке: она в третьем числе записи `H`."""
+    at = journal.index(b"\n") + 1
+    out = journal[:at]
+    while at < len(journal):
+        size = struct.unpack("<I", journal[at:at + 4])[0]
+        record, at = journal[at:at + 8 + size], at + 8 + size
+        if record[8:9] == b"H":
+            body = record[8:25] + bytes(8)
+            record = struct.pack("<II", len(body), xxh64(body) & 0xFFFFFFFF) + body
+        out += record
+    return out
+
+
+def test_journal_tail_lost_with_power(pair):
+    a, b = pair.a.dir, pair.b.dir
+    write(b / "f", b"0")
+    pair.start()
+    pair.sync(lambda: names(pair.a) == ["f"])
+    journal = pair.b.state / "journal"
+    old = journal.read_bytes()
+    for i in b"123":
+        write(b / "f", bytes([i]))
+        pair.sync(lambda: (a / "f").read_bytes() == bytes([i]))
+    pair.b.stop(signal.SIGKILL)
+    journal.write_bytes(of_another_boot(old))
+    write(b / "new", b"new")
+    pair.b.start()
+    pair.sync(lambda: names(pair.a) == ["f", "new"])
+    assert (a / "f").read_bytes() == b"3"
