@@ -35,7 +35,8 @@ def edit(r, top):
     elif kind == "rename":
         r.choice(files).rename(path)
     elif kind == "rmtree":
-        shutil.rmtree(path.parent)
+        # В общий каталог в этот миг может прийти файл с другой стороны.
+        shutil.rmtree(path.parent, ignore_errors=True)
     elif kind == "chmod":
         r.choice(files).chmod(r.choice([0o600, 0o644, 0o755]))
     else:
