@@ -108,11 +108,20 @@ void receive(const Rec *rec, u32 root) {
         return;
     }
     int what = plan(id, dead, rec->m, rec->ver, rec->target, rec->target_len);
-    if (what == SKIP) return;
+    if (what == SKIP) {
+        // Наша сильнее, но там от неё могли отказаться ради той, которой уже нет.
+        if (e->state == LIVE && (rec->ver[0] > e->ver[0] || rec->ver[1] > e->ver[1])) {
+            if (e->need) finish(&needs[e->need - 1]);
+            announce(id);
+        }
+        return;
+    }
     if (what == ADOPT) {
         settle_version(id, rec->ver);
         return;
     }
+    // Эту версию уже просим, объявили её повторно.
+    if (e->need && needs[e->need - 1].st != FAILED && !memcmp(needs[e->need - 1].ver, rec->ver, sizeof rec->ver)) return;
     if (dead && e->kind == K_FILE && e->size > 0) gone_add(id);
     Need need = { .id = id, .dead = dead, .m = rec->m, .ver = { rec->ver[0], rec->ver[1] }, .target = targets.len, .target_len = rec->target_len, .src = NIL };
     put(&targets, rec->target, rec->target_len);

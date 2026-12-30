@@ -113,13 +113,22 @@ fn Sync.receive(mut s: Sync, rec: Rec, root: u32) {
         return
     }
     match s.ix.plan(id, dead, rec.m, rec.ver, rec.target) {
-        .Skip => return,
+        .Skip => {
+            // Наша сильнее, но там от неё могли отказаться ради той, которой уже нет.
+            if e.state == LIVE && (rec.ver[0] > e.ver[0] || rec.ver[1] > e.ver[1]) {
+                if e.need > 0 { s.finish(e.need.to_u64() - 1) }
+                s.announce(id)
+            }
+            return
+        }
         .Adopt => {
             s.settle_version(id, rec.ver)
             return
         }
         .Take | .Conflict => {}
     }
+    // Эту версию уже просим, объявили её повторно.
+    if e.need > 0 && !(s.needs[e.need.to_u64() - 1].st is .Failed) && s.needs[e.need.to_u64() - 1].ver == rec.ver { return }
     if dead && e.kind == FILE && e.size > 0 { s.gone.insert((e.size, e.mtime), id) }
     let need = Need { id, dead, m: rec.m, ver: rec.ver, target: s.targets.len().to_u32(), target_len: rec.target.len().to_u32() }
     s.targets.push_bytes(rec.target)

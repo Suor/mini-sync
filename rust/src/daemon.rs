@@ -843,9 +843,22 @@ impl Daemon {
             return;
         }
         match self.plan(id, dead, rec.meta(), rec.ver, &rec.target) {
-            Plan::Skip => return,
+            Plan::Skip => {
+                // Наша сильнее, но там от неё могли отказаться ради той, которой уже нет.
+                if e.state == LIVE && (rec.ver[0] > e.ver[0] || rec.ver[1] > e.ver[1]) {
+                    if e.need > 0 {
+                        self.finish(e.need as usize - 1);
+                    }
+                    self.announce(id);
+                }
+                return;
+            }
             Plan::Adopt => return self.settle_version(id, rec.ver),
             _ => {}
+        }
+        // Эту версию уже просим, объявили её повторно.
+        if e.need > 0 && matches!(&self.needs[e.need as usize - 1], n if n.ver == rec.ver && !matches!(n.st, St::Failed)) {
+            return;
         }
         if dead && e.kind == FILE && e.size > 0 {
             self.gone.insert((e.size, e.mtime), id);

@@ -257,6 +257,24 @@ def test_source_edited_while_asked(node, last_block):
     assert [x.read_bytes() for x in node.dir.glob("f.sync-conflict-*")] == [mine]
 
 
+@pytest.mark.parametrize("state", [DEAD, LIVE])
+def test_winner_is_announced_again(node, state):
+    (node.dir / "f").write_bytes(b"mine")
+    node.start()
+    p = Peer(node.port)
+    ours = p.next(ENTRIES)[1]
+    # Пир отказался от нашей правки ради своей новее, но отдать её не успел: на её месте уже то, что слабее нашей.
+    p.file(b"f", 200_001, time.time_ns() + 100 * SEC, 9)
+    p.end(p.token(), 0)
+    until(lambda: "need=1 " in node.ctl("status"))
+    p.file(b"f", 1, 5 * SEC + 1, 10, state)
+    seq = slice(-8 - len(text(b"f") + text(b"")), -len(text(b"f") + text(b"")))
+    again = p.next(ENTRIES)[1]
+    assert [ours[:seq.start], ours[seq.stop:]] == [again[:seq.start], again[seq.stop:]]
+    until(lambda: "need=0 " in node.ctl("status"), timeout=5)
+    assert (node.dir / "f").read_bytes() == b"mine"
+
+
 def test_client_that_leaves_early(node):
     # Ответ больше буфера сокета, иначе запись удалась бы и без читателя.
     for i in range(3000):

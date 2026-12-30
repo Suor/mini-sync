@@ -179,11 +179,25 @@ fn (mut a App) receive(rec Rec, root u32) {
 	}
 	what := a.plan(id, dead, rec.m, rec.ver, rec.target)
 	if what == .skip {
+		// Наша сильнее, но там от неё могли отказаться ради той, которой уже нет.
+		if e.state == .live && (rec.ver[0] > e.ver[0] || rec.ver[1] > e.ver[1]) {
+			if e.need > 0 {
+				a.finish(int(e.need) - 1)
+			}
+			a.announce(id)
+		}
 		return
 	}
 	if what == .adopt {
 		a.settle_version(id, rec.ver)
 		return
+	}
+	if e.need > 0 {
+		asked := a.need(int(e.need) - 1)
+		// Эту версию уже просим, объявили её повторно.
+		if asked.st != .failed && asked.ver == rec.ver {
+			return
+		}
 	}
 	if dead && e.kind == .file && e.size > 0 {
 		a.gone[gone_key(e.size, e.mtime)] = id

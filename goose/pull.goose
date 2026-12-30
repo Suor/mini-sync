@@ -123,11 +123,20 @@ fn receive(rec: Rec, root: u32) {
         return;
     }
     let what = plan(id, dead, rec.m, rec.ver, rec.target);
-    if what == SKIP { return; }
+    if what == SKIP {
+        // Наша сильнее, но там от неё могли отказаться ради той, которой уже нет.
+        if e.state == LIVE && (rec.ver[0] > e.ver[0] || rec.ver[1] > e.ver[1]) {
+            if e.need > 0 { finish(e.need as i64 - 1); }
+            announce(id);
+        }
+        return;
+    }
     if what == ADOPT {
         settle_version(id, rec.ver);
         return;
     }
+    // Эту версию уже просим, объявили её повторно.
+    if e.need > 0 && needs[e.need as i64 - 1].st != FAILED && needs[e.need as i64 - 1].ver == rec.ver { return; }
     if dead && e.kind == FILE && e.size > 0 { gone.insert(Gone { e.size, e.mtime }, id); }
     let need = Need { id: id, dead: dead, m: rec.m, ver: rec.ver, target: targets.len as! u32, target_len: rec.target.len as! u32 };
     targets.append(rec.target);

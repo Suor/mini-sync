@@ -113,7 +113,7 @@ def test_unseen_local_edit_survives(pair):
         f.write(b"mine")
         os.utime(f.fileno(), ns=(1_700_000_000 * SEC + 5,) * 2)
         write(a / "f", b"theirs", 1_700_000_100 * SEC + 5)
-        while_writing(pair.b, lambda: "changed here" in pair.b.ctl("status"))
+        while_writing(pair.b, lambda: len(names(pair.b)) == 3)
     (b / "noise").write_bytes(b"")
     pair.sync(lambda: len(names(pair.a)) == 3)
     assert (a / "f").read_bytes() == b"theirs"
