@@ -18,6 +18,7 @@
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
+#include <signal.h>
 #include <unistd.h>
 
 typedef struct { uint8_t *data; int64_t len; } S;
@@ -226,6 +227,8 @@ int64_t ms_unix(S path, bool serve) {
     memcpy(a.sun_path, path.data, path.len);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | (serve ? SOCK_NONBLOCK : 0), 0);
     if (!serve) return connect(fd, (void *)&a, sizeof a) < 0 ? -errno : fd;
+    // Клиент мог уйти, не дочитав ответ.
+    signal(SIGPIPE, SIG_IGN);
     unlink(a.sun_path);
     return bind(fd, (void *)&a, sizeof a) < 0 || listen(fd, 8) < 0 ? -errno : fd;
 }

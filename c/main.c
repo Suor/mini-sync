@@ -2,6 +2,7 @@
 #include "ms.h"
 #include <libgen.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
@@ -374,6 +375,8 @@ int main(int argc, char **argv) {
     if (!load_config(file, name, &cfg, &err) && !current_config(name, &cfg, &(Buf){ 0 })) die("%s", (char *)err.p);
     folders = cfg.folders;
     nfolders = cfg.nfolders;
+    // Клиент мог уйти, не дочитав ответ.
+    signal(SIGPIPE, SIG_IGN);
     struct sockaddr_un a = unix_addr();
     unlink(a.sun_path);
     int ctl = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);

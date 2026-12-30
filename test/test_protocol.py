@@ -255,3 +255,14 @@ def test_source_edited_while_asked(node, last_block):
     until(lambda: len(list(node.dir.glob("f*"))) == 2)
     assert (node.dir / "f").read_bytes() == theirs
     assert [x.read_bytes() for x in node.dir.glob("f.sync-conflict-*")] == [mine]
+
+
+def test_client_that_leaves_early(node):
+    # Ответ больше буфера сокета, иначе запись удалась бы и без читателя.
+    for i in range(3000):
+        (node.dir / f"{i:0240}").touch()
+    node.start()
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(str(node.state / "sock"))
+        s.sendall(b"list work\n")
+    until(lambda: node.ctl("status"), "ответ")
