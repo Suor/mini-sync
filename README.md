@@ -142,7 +142,7 @@ Simulated networks, seconds, medians. Syncthing waits 10 s after a change by def
 | RSS, 10,000 files | 7 MB | 7 MB | 7 MB | 155 MB | 92 MB |
 
 Good is 300 Mbit/s near and 50 far with no loss, poor is 20 and 10 Mbit/s with 1% and 2% of packets lost; far is 300 ms away.
-All versions but the assembly one are equally fast, see [Seven versions](BENCHMARKS.md#seven-versions) for what differs.
+All versions are equally fast, see [Seven versions](BENCHMARKS.md#seven-versions) for what differs.
 
 Changes inside `.git` wait for a second of silence on purpose, so that a ref does not arrive before its objects. The commit
 above is to a repo not touched lately, right after another one Mutagen takes 0.08 s.

@@ -57,6 +57,7 @@ extern fn ms_fsync(fd: i32) -> i64;
 extern fn ms_syncfs(fd: i32) -> i64;
 extern fn ms_dev(path: const u8[:]) -> i64;
 extern fn ms_start_write(fd: i32);
+extern fn ms_fsync_all(fds: const i32[:], res: i64[:]) -> bool;
 extern fn ms_filled(dir: const u8[:]) -> i64;
 extern fn ms_restart();
 extern fn ms_getdents(fd: i32, b: u8[:]) -> i64;

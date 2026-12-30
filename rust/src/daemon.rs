@@ -25,6 +25,8 @@ const OUT_HIGH: usize = 256 << 10;
 const BATCH: usize = 512;
 /// С какого размера пачки один syncfs выгоднее отдельных fsync: на btrfs они не складываются.
 const SYNCFS_FROM: usize = 32;
+/// Одновременные fsync складываются, и syncfs обгоняет их позже.
+const TOGETHER_MOST: usize = 128;
 const SETTLE: Duration = Duration::from_secs(1);
 const SETTLE_MAX: Duration = Duration::from_secs(10);
 /// Очередь inotify читается не чаще: ядро склеивает повторы, пока её не читают. После затишья шаг растёт от нуля.
@@ -1364,12 +1366,16 @@ impl Daemon {
         self.ready_bytes = self.ready.iter().map(|t| self.needs[t.need].m.size).sum();
         // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
         let sync = |t: &Temp| sys::check(unsafe { libc::fsync(t.file.0) });
-        let all = ready.len() >= SYNCFS_FROM && sys::check(unsafe { libc::syncfs(ready[0].file.0) }).is_ok();
         // Иначе fsync ждал бы каждый файл отдельно.
-        if !all && ready.len() > 1 {
+        if ready.len() > 1 && ready.len() < TOGETHER_MOST {
             ready.iter().for_each(write_out);
         }
-        let failed: Vec<Option<Error>> = ready.iter().map(|t| if all { None } else { sync(t).err() }).collect();
+        let fds: Vec<i32> = ready.iter().map(|t| t.file.0).collect();
+        let together = if fds.len() > 2 && fds.len() < TOGETHER_MOST { sys::fsync_all(&fds) } else { None };
+        let failed: Vec<Option<Error>> = together.unwrap_or_else(|| {
+            let all = ready.len() >= SYNCFS_FROM && sys::check(unsafe { libc::syncfs(fds[0]) }).is_ok();
+            ready.iter().map(|t| if all { None } else { sync(t).err() }).collect()
+        });
         for (t, e) in ready.into_iter().zip(failed) {
             let n = t.need;
             if self.needs[n].st != St::Ready {

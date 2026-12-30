@@ -3,6 +3,8 @@
 
 // С какого размера пачки один syncfs выгоднее отдельных fsync: на btrfs они не складываются.
 #define SYNCFS_FROM 32
+// Одновременные fsync складываются, и syncfs обгоняет их позже.
+#define TOGETHER_MOST 128
 
 enum { SKIP, ADOPT, TAKE, CONFLICT };
 typedef struct { u32 need; int fd; } Temp;
@@ -576,11 +578,15 @@ static void commit(void) {
         }
     }
     // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
-    bool all = n >= SYNCFS_FROM && !syncfs(ready[0].fd);
-    // Иначе fsync ждал бы каждый файл отдельно.
-    for (u32 i = 0; i < n && n > 1 && !all; i++) sync_file_range(ready[i].fd, 0, 0, SYNC_FILE_RANGE_WRITE);
     i64 synced[n + 1];
-    for (u32 i = 0; i < n; i++) synced[i] = all ? 0 : R(fsync(ready[i].fd));
+    int fds[n + 1];
+    for (u32 i = 0; i < n; i++) {
+        fds[i] = ready[i].fd;
+        // Иначе fsync ждал бы каждый файл отдельно.
+        if (n > 1 && n < TOGETHER_MOST) sync_file_range(fds[i], 0, 0, SYNC_FILE_RANGE_WRITE);
+    }
+    bool done = n > 2 && n < TOGETHER_MOST && fsync_all(fds, synced, n), all = !done && n >= SYNCFS_FROM && !syncfs(fds[0]);
+    for (u32 i = 0; i < n && !done; i++) synced[i] = all ? 0 : R(fsync(fds[i]));
     for (u32 i = 0; i < n; i++) {
         Need *d = &needs[ready[i].need];
         if (d->st != READY || synced[i] < 0) {

@@ -36,29 +36,30 @@ ASM is NASM for x86-64, ported from C0 and then optimized, it was measured later
 | RSS, 30,000 files | 6.2 MB | 6.6 MB | 5.6 MB | 6.3 MB | 6.3 MB | 3.6 MB | 3.2 MB |
 | RSS right after sending 30,000 files | 7.1 MB | 7.3 MB | 6.5 MB | 7.1 MB | 7.8 MB | 4.2 MB | 4.3 MB |
 | RSS a minute later | 6.1 MB | 6.4 MB | 5.8 MB | 6.0 MB | 6.1 MB | 3.5 MB | 3.3 MB |
-| Binary | 659 KB | 267 KB | 101 KB | 386 KB | 228 KB | 135 KB | 121 KB |
+| Binary | 662 KB | 267 KB | 105 KB | 389 KB | 229 KB | 135 KB | 125 KB |
 
 CPU is of both sides together, folders in memory, 13 interleaved runs on a busy machine: each run is compared to its own
 average, then medians are. Almost all of it is spent in the kernel, so the language hardly shows. C0 was 8–24% ahead until
 its tricks were ported to the rest: fewer system calls for each file, no extra copies, buffers returned when idle. Rust gained
 the most, it also used to open the directory anew for each received file.
 
-A batch of new files on a real disk, 30 of 3 KB each on btrfs: 45 ms in ASM (quartiles 34–100) against 198 ms in C0 (170–303),
-120 batches of each. Rust, Goose, C, Blood and V are like C0, 168–197 ms in 20–60 batches. ASM asks the disk to sync all
-files of a batch at once through `io_uring`, the others wait for them one by one.
+A batch of 30 new files, 3 KB each, on a real disk with btrfs takes 60–87 ms in all versions, medians of 32 interleaved batches,
+and took 260 ms before. All files of a batch are synced to the disk at once through `io_uring`, not one after another. ASM did
+it first. It also asks for up to 2048 files at a time and creates them without a temporary name, this is not ported: 3000 files
+cost its receiver 467 ms of CPU against 770 ms in Rust and 885 ms in C0, medians of 7 runs.
 
 Code without comments and blank lines. Statements are counted approximately, model tokens are an estimate for the whole source.
 
 | | Rust | Goose | C | Blood | V | C0 | ASM |
 |---|---|---|---|---|---|---|---|
-| Lines | 2881 | 2954 | 2789 | 2957 | 4398 | 3420 | 9606 |
-| Words | 11,693 | 15,417 | 14,342 | 16,036 | 16,204 | 19,280 | 29,441 |
-| Characters | 82,354 | 83,612 | 85,259 | 93,556 | 92,803 | 112,341 | 163,940 |
-| Functions | 172 | 228 | 222 | 269 | 320 | 326 | — |
-| Statements | 1881 | 2498 | 2266 | 2464 | 2807 | 2762 | — |
-| Model tokens, with comments | 51,000 | 49,000 | 52,000 | 59,000 | 58,000 | 71,000 | 120,000 |
+| Lines | 2969 | 3009 | 2844 | 3013 | 4467 | 3482 | 9642 |
+| Words | 12,114 | 15,795 | 14,680 | 16,391 | 16,574 | 19,686 | 29,540 |
+| Characters | 85,416 | 86,046 | 87,501 | 95,973 | 95,298 | 115,002 | 164,574 |
+| Functions | 175 | 229 | 224 | 270 | 322 | 331 | — |
+| Statements | 1937 | 2550 | 2317 | 2517 | 2863 | 2816 | — |
+| Model tokens, with comments | 53,000 | 51,000 | 54,000 | 61,000 | 60,000 | 73,000 | 121,000 |
 
-Goose, Blood and V include a layer of system calls in C, 260 lines or so. `v fmt` puts every short `if` on three lines.
+Goose, Blood and V include a layer of system calls in C, 300 lines or so. `v fmt` puts every short `if` on three lines.
 
 Writing each with Claude Opus 5.6, until the tests passed for the first time:
 

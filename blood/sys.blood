@@ -70,6 +70,7 @@ extern service Sys {
     fn syncfs(fd: i32) -> i64 = "ms_syncfs"
     fn dev(path: [u8]) -> i64 = "ms_dev"
     fn start_write(fd: i32) = "ms_start_write"
+    fn fsync_all(fds: [i32], mut res: [i64]) -> bool = "ms_fsync_all"
     fn filled(dir: [u8]) -> i64 = "ms_filled"
     fn restart() = "ms_restart"
     fn getdents(fd: i32, mut b: [u8]) -> i64 = "ms_getdents"

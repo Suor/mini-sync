@@ -81,6 +81,7 @@ fn C.ms_fsync(fd int) i64
 fn C.ms_syncfs(fd int) i64
 fn C.ms_dev(path &u8, path_len int) i64
 fn C.ms_start_write(fd int)
+fn C.ms_fsync_all(fds &int, res &i64, n int) bool
 fn C.ms_filled(dir &u8, dir_len int) i64
 fn C.ms_restart()
 fn C.ms_getdents(fd int, b &u8, n int) i64
@@ -241,6 +242,11 @@ fn sys_syncfs(fd int) i64 {
 @[inline]
 fn sys_dev(path string) i64 {
 	return C.ms_dev(path.str, path.len)
+}
+
+@[inline]
+fn sys_fsync_all(fds []int, mut res []i64) bool {
+	return C.ms_fsync_all(fds.data, res.data, fds.len)
 }
 
 @[inline]

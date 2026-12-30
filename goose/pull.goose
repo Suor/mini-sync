@@ -14,6 +14,8 @@ const BLOCK = 128 << 10;
 const BATCH = 512;
 // С какого размера пачки один syncfs выгоднее отдельных fsync: на btrfs они не складываются.
 const SYNCFS_FROM = 32;
+// Одновременные fsync складываются, и syncfs обгоняет их позже.
+const TOGETHER_MOST = 128;
 
 const IDLE: u8 = 0;
 const ASKED: u8 = 1;
@@ -605,10 +607,16 @@ fn commit() {
     }
     // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
     var synced: i64[>..] = [];
-    let all = now.len >= SYNCFS_FROM && ms_syncfs(now[0].fd) == 0;
-    // Иначе fsync ждал бы каждый файл отдельно.
-    if !all && now.len > 1 { for t in now { ms_start_write(t.fd); } }
-    for t in now { synced.push(if all { 0 } else { ms_fsync(t.fd) }); }
+    var fds: i32[>..] = [];
+    for t in now {
+        fds.push(t.fd);
+        synced.push(0);
+        // Иначе fsync ждал бы каждый файл отдельно.
+        if now.len > 1 && now.len < TOGETHER_MOST { ms_start_write(t.fd); }
+    }
+    let done = now.len > 2 && now.len < TOGETHER_MOST && ms_fsync_all(fds, synced);
+    let all = !done && now.len >= SYNCFS_FROM && ms_syncfs(now[0].fd) == 0;
+    if !done && !all { for t, i in now { synced[i] = ms_fsync(t.fd); } }
     for t, i in now {
         if needs[t.need].st != READY {
             discard(t);

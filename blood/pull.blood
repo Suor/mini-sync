@@ -6,6 +6,8 @@ const BLOCK: u64 = 128 << 10
 const BATCH: u64 = 512
 /// С какого размера пачки один syncfs выгоднее отдельных fsync: на btrfs они не складываются.
 const SYNCFS_FROM: u64 = 32
+/// Одновременные fsync складываются, и syncfs обгоняет их позже.
+const TOGETHER_MOST: u64 = 128
 
 @derive(Copy, Eq)
 enum St {
@@ -586,11 +588,17 @@ fn Sync.commit(mut s: Sync) needs { Sys } {
         }
     }
     // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
-    let whole = now.len() >= SYNCFS_FROM && Sys.syncfs(now[0].fd) == 0
     let synced: Vec<i64> = []
-    // Иначе fsync ждал бы каждый файл отдельно.
-    if !whole && now.len() > 1 { for t in now { Sys.start_write(t.fd) } }
-    for t in now { synced.push(if whole { 0 } else { Sys.fsync(t.fd) }) }
+    let fds: Vec<i32> = []
+    for t in now {
+        fds.push(t.fd)
+        synced.push(0)
+        // Иначе fsync ждал бы каждый файл отдельно.
+        if now.len() > 1 && now.len() < TOGETHER_MOST { Sys.start_write(t.fd) }
+    }
+    let together = now.len() > 2 && now.len() < TOGETHER_MOST && Sys.fsync_all(fds, mut synced)
+    let whole = !together && now.len() >= SYNCFS_FROM && Sys.syncfs(now[0].fd) == 0
+    if !together && !whole { for i in 0..now.len() { synced[i] = Sys.fsync(now[i].fd) } }
     for i in 0..now.len() {
         let t = now[i]
         if !(s.needs[t.need].st is .Ready) {

@@ -7,6 +7,7 @@
 #include <linux/fcntl.h>
 #include <linux/fs.h>
 #include <linux/in.h>
+#include <linux/io_uring.h>
 #include <linux/inotify.h>
 #include <linux/mman.h>
 #include <linux/openat2.h>
@@ -70,6 +71,8 @@ static inline int utimensat(int dir, const char *name, const struct timespec ts[
 static inline int ftruncate(int fd, long n) { return CALL(ftruncate, fd, n); }
 static inline int fsync(int fd) { return CALL(fsync, fd); }
 static inline int syncfs(int fd) { return CALL(syncfs, fd); }
+static inline int io_uring_setup(unsigned n, struct io_uring_params *p) { return CALL(io_uring_setup, n, p); }
+static inline int io_uring_enter(int ring, unsigned ask, unsigned wait, unsigned flags) { return CALL(io_uring_enter, ring, ask, wait, flags); }
 static inline int flock(int fd, int how) { return CALL(flock, fd, how); }
 static inline int sync_file_range(int fd, long off, long n, unsigned flags) { return CALL(sync_file_range, fd, off, n, flags); }
 static inline ssize_t copy_file_range(int src, int dst, size_t n) { return CALL(copy_file_range, src, 0, dst, 0, n, 0); }
@@ -90,6 +93,8 @@ static inline ssize_t send(int fd, const void *p, size_t n) { return CALL(sendto
 static inline int setsockopt(int fd, int level, int name, const void *p, int n) { return CALL(setsockopt, fd, level, name, p, n); }
 static inline int getsockopt(int fd, int level, int name, void *p, int *n) { return CALL(getsockopt, fd, level, name, p, n); }
 static inline void *mmap_anon(size_t n) { return (void *)CALL(mmap, 0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); }
+#define MAP_FAILED ((void *)-1)
+static inline void *mmap_shared(size_t n, int fd, long off) { return (void *)CALL(mmap, 0, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, off); }
 static inline int munmap(void *p, size_t n) { return CALL(munmap, p, n); }
 static inline int madvise(void *p, size_t n, int how) { return CALL(madvise, p, n, how); }
 static inline int uname(struct new_utsname *u) { return CALL(uname, u); }

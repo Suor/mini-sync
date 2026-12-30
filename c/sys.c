@@ -1,4 +1,6 @@
 #include "ms.h"
+#include <linux/io_uring.h>
+#include <linux/io_uring.h>
 #include <linux/openat2.h>
 #include <stdarg.h>
 #include <sys/mman.h>
@@ -213,4 +215,32 @@ void make_parents(const char *path) {
         *s = 0;
         mkdir(p, 0755);
     }
+}
+
+// fsync всех сразу: одновременные ФС складывает. false — ядро io_uring не даёт.
+bool fsync_all(const int *fds, i64 *res, u32 n) {
+    struct io_uring_params p = { 0 };
+    int ring = syscall(SYS_io_uring_setup, n, &p);
+    if (ring < 0) return false;
+    size_t asks = p.sq_off.array + p.sq_entries * sizeof(u32), answers = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+    size_t size = asks > answers ? asks : answers, calls_size = p.sq_entries * sizeof(struct io_uring_sqe);
+    char *q = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, ring, IORING_OFF_SQ_RING);
+    struct io_uring_sqe *calls = mmap(0, calls_size, PROT_READ | PROT_WRITE, MAP_SHARED, ring, IORING_OFF_SQES);
+    bool ok = q != MAP_FAILED && calls != MAP_FAILED;
+    for (u32 i = 0; ok && i < n; i++) {
+        calls[i] = (struct io_uring_sqe){ .opcode = IORING_OP_FSYNC, .fd = fds[i], .user_data = i };
+        ((u32 *)(q + p.sq_off.array))[i] = i;
+    }
+    if (ok) __atomic_store_n((u32 *)(q + p.sq_off.tail), n, __ATOMIC_RELEASE);
+    for (u32 left = n; ok && __atomic_load_n((u32 *)(q + p.cq_off.tail), __ATOMIC_ACQUIRE) < n;) {
+        long r = syscall(SYS_io_uring_enter, ring, left, n, IORING_ENTER_GETEVENTS, 0, 0);
+        if (r >= 0) left -= r;
+        else ok = errno == EINTR;
+    }
+    const struct io_uring_cqe *done = (void *)(q + p.cq_off.cqes);
+    for (u32 i = 0; ok && i < n; i++) res[done[i].user_data] = done[i].res;
+    if (q != MAP_FAILED) munmap(q, size);
+    if (calls != MAP_FAILED) munmap(calls, calls_size);
+    close(ring);
+    return ok;
 }

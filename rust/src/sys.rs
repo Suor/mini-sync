@@ -1,6 +1,7 @@
 //! Тонкие обёртки над вызовами Linux, которых нет в std.
 use std::ffi::{CStr, CString};
 use std::io::{Error, Result};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const FILE: u8 = 1;
 pub const DIR: u8 = 2;
@@ -225,4 +226,75 @@ pub fn parse_stamp(s: &[u8]) -> Option<i64> {
     tm.tm_sec = num(13, 15)?;
     tm.tm_isdst = -1;
     Some(unsafe { libc::mktime(&mut tm) })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RingCall {
+    op: u8,
+    flags: u8,
+    priority: u16,
+    fd: i32,
+    unused: [u64; 3],
+    user: u64,
+    unused_too: [u64; 3],
+}
+
+#[repr(C)]
+struct RingDone {
+    user: u64,
+    res: i32,
+    flags: u32,
+}
+
+struct Mapped(*mut u8, usize);
+
+impl Mapped {
+    fn new(size: usize, fd: &Fd, off: i64) -> Option<Mapped> {
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.0, off) };
+        (p != libc::MAP_FAILED).then_some(Mapped(p.cast(), size))
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.0.cast(), self.1) };
+    }
+}
+
+/// fsync всех сразу: одновременные ФС складывает. None — ядро io_uring не даёт.
+pub fn fsync_all(fds: &[i32]) -> Option<Vec<Option<Error>>> {
+    const OP_FSYNC: u8 = 3;
+    const GETEVENTS: u32 = 1;
+    const OFF_CALLS: i64 = 0x1000_0000;
+    let n = fds.len() as u32;
+    // struct io_uring_params: числа очередей, затем смещения в очереди вопросов с 10-го слова и ответов с 20-го.
+    let mut p = [0u32; 30];
+    let ring = Fd(check(unsafe { libc::syscall(libc::SYS_io_uring_setup, n, p.as_mut_ptr()) } as i32).ok()?);
+    let [asks, answers] = [p[0] as usize, p[1] as usize];
+    let [ask_tail, ask_array, done_tail, done_array] = [p[11], p[16], p[21], p[25]].map(|x| x as usize);
+    let q = Mapped::new((ask_array + asks * 4).max(done_array + answers * size_of::<RingDone>()), &ring, 0)?;
+    let calls = Mapped::new(asks * size_of::<RingCall>(), &ring, OFF_CALLS)?;
+    let word = |off: usize| unsafe { &*q.0.add(off).cast::<AtomicU32>() };
+    for (i, &fd) in fds.iter().enumerate() {
+        let call = RingCall { op: OP_FSYNC, flags: 0, priority: 0, fd, unused: [0; 3], user: i as u64, unused_too: [0; 3] };
+        unsafe { calls.0.cast::<RingCall>().add(i).write(call) };
+        word(ask_array + i * 4).store(i as u32, Ordering::Relaxed);
+    }
+    word(ask_tail).store(n, Ordering::Release);
+    let mut left = n;
+    while word(done_tail).load(Ordering::Acquire) < n {
+        let r = unsafe { libc::syscall(libc::SYS_io_uring_enter, ring.0, left, n, GETEVENTS, 0usize, 0usize) };
+        match r {
+            0.. => left -= r as u32,
+            _ if Error::last_os_error().raw_os_error() == Some(libc::EINTR) => {}
+            _ => return None,
+        }
+    }
+    let mut failed: Vec<Option<Error>> = fds.iter().map(|_| None).collect();
+    for i in 0..fds.len() {
+        let d = unsafe { &*q.0.add(done_array).cast::<RingDone>().add(i) };
+        failed[d.user as usize] = (d.res < 0).then(|| Error::from_raw_os_error(-d.res));
+    }
+    Some(failed)
 }

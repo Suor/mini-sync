@@ -8,6 +8,8 @@ const block = 128 << 10
 const batch = 512
 // С какого размера пачки один syncfs выгоднее отдельных fsync: на btrfs они не складываются.
 const syncfs_from = 32
+// Одновременные fsync складываются, и syncfs обгоняет их позже.
+const together_most = 128
 
 enum Stage as u8 {
 	idle
@@ -850,14 +852,21 @@ fn (mut a App) commit() {
 	}
 	a.ready.trim(rest)
 	// Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
-	all := now.len >= syncfs_from && sys_syncfs(now[0].fd) == 0
+	fds := []int{len: now.len, init: now[index].fd}
 	// Иначе fsync ждал бы каждый файл отдельно.
-	if !all && now.len > 1 {
-		for t in now {
-			sys_start_write(t.fd)
+	if now.len > 1 && now.len < together_most {
+		for fd in fds {
+			sys_start_write(fd)
 		}
 	}
-	mut synced := []i64{len: now.len, init: if all { i64(0) } else { sys_fsync(now[index].fd) }}
+	mut synced := []i64{len: now.len}
+	together := now.len > 2 && now.len < together_most && sys_fsync_all(fds, mut synced)
+	all := !together && now.len >= syncfs_from && sys_syncfs(now[0].fd) == 0
+	if !together && !all {
+		for i, fd in fds {
+			synced[i] = sys_fsync(fd)
+		}
+	}
 	for i, t in now {
 		if a.need(t.need).st != .ready {
 			a.discard(t)

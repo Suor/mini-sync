@@ -49,6 +49,7 @@ extern u8 scratch[BLOCK];
 void *reserve(size_t size);
 void unreserve(void *p, size_t size);
 void release(void *p, size_t used);
+bool fsync_all(const int *fds, i64 *res, u32 n);
 void give_back(void *p);
 void clear(Buf *b);
 void free_buf(Buf *b);
