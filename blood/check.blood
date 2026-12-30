@@ -1,0 +1,93 @@
+/// Что начнёт и что перестанет синхронизироваться с новой настройкой.
+namespace ms
+
+@derive(Copy)
+struct Total { files: u64 = 0, size: u64 = 0 }
+
+/// Одна и та же папка по прежней и по новой настройке.
+struct Walk { root: Vec<u8>, old: Config, new: Config, was: Rules, now: Rules, path: Vec<u8> = [], out: Vec<u8> = [], removed: bool = false }
+
+fn Walk.full(w: Walk) -> Vec<u8> {
+    let p = w.root.clone()
+    p.push('/')
+    p.push_bytes(w.path)
+    p
+}
+
+fn Walk.total(mut w: Walk, gone: bool, up: Gate, mut sum: Total) needs { Sys } {
+    let base = w.path.len()
+    for name in list_dir(w.full()) {
+        enter(mut w.path, base, name)
+        let m: Meta = .{}
+        if Sys.stat(CWD, w.full(), mut m) < 0 { continue }
+        let dir = m.kind == DIR
+        let g = if gone { w.old.rules.step(w.was, up, w.path, dir) } else { w.new.rules.step(w.now, up, w.path, dir) }
+        if g is .Shut { continue }
+        if dir {
+            w.total(gone, g, mut sum)
+        } else {
+            sum.files += 1
+            sum.size += m.size
+        }
+    }
+    w.path.truncate(base)
+}
+
+fn Walk.dir(mut w: Walk, old: Gate, new: Gate) needs { Sys } {
+    let base = w.path.len()
+    for name in list_dir(w.full()) {
+        enter(mut w.path, base, name)
+        let m: Meta = .{}
+        if Sys.stat(CWD, w.full(), mut m) < 0 { continue }
+        let dir = m.kind == DIR
+        let was = w.old.rules.step(w.was, old, w.path, dir)
+        let now = w.new.rules.step(w.now, new, w.path, dir)
+        let gone = now is .Shut
+        if (was is .Shut) == gone {
+            if dir && !gone { w.dir(was, now) }
+            continue
+        }
+        w.removed = w.removed || gone
+        w.out.push_str(if gone { "    - " } else { "    + " })
+        w.out.push_bytes(w.path)
+        if dir {
+            let sum: Total = .{}
+            w.total(gone, if gone { was } else { now }, mut sum)
+            w.out.push_str("/  (files: ${sum.files}, MB: ${(sum.size + 999999) / 1000000})")
+        }
+        w.out.push('\n')
+    }
+    w.path.truncate(base)
+}
+
+/// old — пустая, если действующей настройки ещё нет.
+fn check(move old: Config, move new: Config) needs { Sys } {
+    let out: Vec<u8> = []
+    let same = true
+    let w = Walk { root: [], old, new, was: .{}, now: .{} }
+    for i in 0..w.new.folders.len() {
+        let known = folder_named(w.old.folders, w.new.folders[i].name)
+        w.root = w.new.folders[i].root.clone()
+        w.now = w.new.folders[i].rules
+        w.was = if known is .Some(k) { w.old.folders[k].rules } else { .{} }
+        w.out.clear()
+        w.path.clear()
+        w.dir(if known is .Some(_) { .Open } else { .Shut }, .Open)
+        if known is .Some(_) && w.out.len() == 0 { continue }
+        same = false
+        out.push_bytes(show(w.new.folders[i].name))
+        if known is .None { out.push_str(if is_dir(w.root) { "  new" } else { "  new, no such directory here, it will be created" }) }
+        out.push('\n')
+        out.push_bytes(w.out)
+    }
+    for f in w.old.folders {
+        if folder_named(w.new.folders, f.name) is .Some(_) { continue }
+        same = false
+        w.removed = true
+        out.push_bytes(show(f.name))
+        out.push_str("  is not synced anymore\n")
+    }
+    if same { out.push_str("same files\n") }
+    if w.removed { out.push_str("What stops syncing stays on both machines.\n") }
+    let _ = Sys.write(1, out)
+}

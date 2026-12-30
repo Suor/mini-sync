@@ -1,0 +1,200 @@
+/// Системные вызовы и коды ошибок.
+namespace ms
+
+/// ino — только у файла, 0 — неизвестен.
+@repr(C) @derive(Copy, Eq)
+struct Meta { size: u64 = 0, mtime: i64 = 0, ino: u64 = 0, mode: u16 = 0, kind: u8 = 0 }
+
+@repr(C) @derive(Copy)
+struct PollFd { fd: i32, events: i16, revents: i16 = 0 }
+
+/// Бит в mode: содержимое сменилось при тех же размере и mtime, верить им нельзя.
+const SWAPPED: u16 = 0x8000
+
+const FILE: u8 = 1
+const DIR: u8 = 2
+const LINK: u8 = 3
+const OTHER: u8 = 4
+
+const ENOENT: i64 = -2
+const EAGAIN: i64 = -11
+const EEXIST: i64 = -17
+const ENOTEMPTY: i64 = -39
+// Свои причины идут за пределами errno.
+const E_CHANGED: i64 = -1001
+const E_STOPPED: i64 = -1002
+const E_PEER: i64 = -1003
+const E_WAIT: i64 = -1004
+const E_TORN: i64 = -1006
+const E_CLOSED: i64 = -1007
+const E_WRONG: i64 = -1008
+const E_CONFIG: i64 = -1009
+
+const NOREPLACE: u32 = 1
+const EXCHANGE: u32 = 2
+/// Вместо дескриптора каталога: путь полный.
+const CWD: i32 = -100
+
+const SECOND: i64 = 1000000000
+
+/// Прослойка из sys.c; ошибка возвращается как -errno.
+extern service Sys {
+    fn open_dir(root: [u8], rel: [u8]) -> i64 = "ms_open_dir"
+    fn open_sub(dir: i32, name: [u8]) -> i64 = "ms_open_sub"
+    fn open_file(dir: i32, name: [u8]) -> i64 = "ms_open_file"
+    fn open(path: [u8]) -> i64 = "ms_open"
+    fn create(dir: i32, name: [u8], mode: u16) -> i64 = "ms_create"
+    fn append(path: [u8]) -> i64 = "ms_append"
+    fn close(fd: i32) = "ms_close"
+    fn exit(code: i32) = "ms_exit"
+    fn trim() = "ms_trim"
+    fn heap() = "ms_heap"
+    fn stat(dir: i32, name: [u8], mut m: Meta) -> i64 = "ms_stat"
+    fn fstat(fd: i32, mut m: Meta) -> i64 = "ms_fstat"
+    fn readlink(dir: i32, name: [u8], mut out: [u8]) -> i64 = "ms_readlink"
+    fn symlink(target: [u8], dir: i32, name: [u8]) -> i64 = "ms_symlink"
+    fn rename(d1: i32, src: [u8], d2: i32, dst: [u8], flags: u32) -> i64 = "ms_rename"
+    fn unlink(dir: i32, name: [u8]) -> i64 = "ms_unlink"
+    fn rmdir(dir: i32, name: [u8]) -> i64 = "ms_rmdir"
+    fn mkdir(dir: i32, name: [u8]) -> i64 = "ms_mkdir"
+    fn chmod(dir: i32, name: [u8], mode: u16) -> i64 = "ms_chmod"
+    fn utime(dir: i32, name: [u8], t: i64) -> i64 = "ms_utime"
+    fn set_meta(fd: i32, was: u16, mode: u16, t: i64) -> i64 = "ms_set_meta"
+    fn pread(fd: i32, mut b: [u8], off: i64) -> i64 = "ms_pread"
+    fn pwrite(fd: i32, b: [u8], off: i64) -> i64 = "ms_pwrite"
+    fn write(fd: i32, b: [u8]) -> i64 = "ms_write"
+    fn read(fd: i32, mut b: [u8]) -> i64 = "ms_read"
+    fn copy(src: i32, dst: i32, len: i64) -> i64 = "ms_copy"
+    fn truncate(fd: i32, size: i64) -> i64 = "ms_truncate"
+    fn fsync(fd: i32) -> i64 = "ms_fsync"
+    fn syncfs(fd: i32) -> i64 = "ms_syncfs"
+    fn dev(path: [u8]) -> i64 = "ms_dev"
+    fn start_write(fd: i32) = "ms_start_write"
+    fn filled(dir: [u8]) -> i64 = "ms_filled"
+    fn restart() = "ms_restart"
+    fn getdents(fd: i32, mut b: [u8]) -> i64 = "ms_getdents"
+    fn realpath(path: [u8], mut out: [u8]) -> i64 = "ms_realpath"
+    fn lock(path: [u8]) -> i64 = "ms_lock"
+    fn inotify() -> i64 = "ms_inotify"
+    fn watch(ino: i32, path: [u8], mask: u32) -> i64 = "ms_watch"
+    fn unwatch(ino: i32, wd: i32) = "ms_unwatch"
+    fn ip(s: [u8]) -> i64 = "ms_ip"
+    fn listen(ip: u32, port: i32) -> i64 = "ms_listen"
+    fn accept(listener: i32, mut ip: u32) -> i64 = "ms_accept"
+    fn connect(ip: u32, port: i32) -> i64 = "ms_connect"
+    fn sock_error(fd: i32) -> i64 = "ms_sock_error"
+    fn tune(fd: i32) = "ms_tune"
+    fn recv(fd: i32, mut b: [u8]) -> i64 = "ms_recv"
+    fn send(fd: i32, b: [u8]) -> i64 = "ms_send"
+    fn unix(path: [u8], serve: bool) -> i64 = "ms_unix"
+    fn accept_unix(listener: i32) -> i64 = "ms_accept_unix"
+    fn poll(mut fds: [PollFd], ms: i64) -> i64 = "ms_poll"
+    fn now() -> i64 = "ms_now"
+    fn now_secs() -> i64 = "ms_now_secs"
+    fn mono() -> i64 = "ms_mono"
+    fn stamp(secs: i64, mut out: [u8]) = "ms_stamp"
+    fn parse_stamp(s: [u8]) -> i64 = "ms_parse_stamp"
+}
+
+/// Причина неудачи: -errno или E_*.
+@derive(Copy)
+struct Err { code: i64 }
+
+fn ok(r: i64) -> i64 fails { Err } { if r < 0 { fail Err { code: r } } else { r } }
+fn must(r: i64) fails { Err } { let _ = ok(r)? }
+fn fd(r: i64) -> i32 fails { Err } { ok(r)?.to_i32() }
+
+fn why(code: i64) -> str {
+    match code {
+        E_CHANGED => "changed here",
+        E_STOPPED => "folder is stopped",
+        E_PEER => "is changing at the peer",
+        E_WAIT => "waits for its contents to be deleted",
+        E_TORN => "corrupted stream",
+        E_CLOSED => "connection closed",
+        E_WRONG => "wrong peer or version",
+        E_CONFIG => "new config",
+        _ => "errno ${-code}",
+    }
+}
+
+
+fn say(text: str) needs { Sys } { let _ = Sys.write(2, "$text\n") }
+
+fn die(text: str) needs { Sys } {
+    say(text)
+    Sys.exit(1)
+}
+
+fn has(s: [u8], b: u8) -> bool { std.bytes.find_byte(s, 0, s.len(), b) < s.len() }
+fn has_text(s: [u8], what: [u8]) -> bool { std.bytes.find(s, 0, s.len(), what) < s.len() }
+
+/// Следующая часть s до sep; у пустой строки часть одна, пустая.
+fn next_part(s: [u8], mut at: u64, sep: u8) -> Option<[u8]> {
+    if at > s.len() { return .None }
+    let start = at
+    let end = std.bytes.find_byte(s, start, s.len(), sep)
+    at = end + 1
+    .Some(s[start..end])
+}
+
+fn exists(path: [u8]) -> bool needs { Sys } {
+    let m: Meta = .{}
+    Sys.stat(CWD, path, mut m) >= 0
+}
+
+fn is_dir(path: [u8]) -> bool needs { Sys } {
+    let m: Meta = .{}
+    Sys.stat(CWD, path, mut m) >= 0 && m.kind == DIR
+}
+
+/// Дописывает к out весь файл.
+fn read_file(path: [u8], mut out: Vec<u8>) needs { Sys } fails { Err } {
+    let f = fd(Sys.open(path))?
+    defer Sys.close(f)
+    while true {
+        let at = out.len()
+        out.resize_u8(at + (64 << 10), 0)
+        let b = out.slice_mut(at, at + (64 << 10))
+        let n = Sys.read(f, mut b)
+        out.truncate(at + std.num.max(n, 0).to_u64())
+        if ok(n)? == 0 { return }
+    }
+}
+
+fn write_atomic(path: str, text: [u8]) needs { Sys } fails { Err } {
+    let tmp = "$path.new"
+    let _ = Sys.unlink(CWD, tmp)
+    let f = fd(Sys.create(CWD, tmp, 0o600))?
+    let r = Sys.write(f, text)
+    Sys.close(f)
+    must(r)?
+    must(Sys.rename(CWD, tmp, CWD, path, 0))?
+}
+
+/// Имена в каталоге по порядку, без `.` и `..`; нет каталога — нет и имён.
+fn list_dir(dir: [u8]) -> Vec<Vec<u8>> needs { Sys } {
+    let out: Vec<Vec<u8>> = []
+    let f = fd(Sys.open(dir)) catch { Err { .. } => return out }
+    defer Sys.close(f)
+    let buf = Vec.zeroed_u8(64 << 10)
+    while true {
+        let n = Sys.getdents(f, mut buf)
+        if n <= 0 { break }
+        let at: u64 = 0
+        while at < n.to_u64() {
+            let e = dent(buf, mut at)
+            if e.name != b"." && e.name != b".." { out.push(e.name.to_vec()) }
+        }
+    }
+    out.sort_by { a, b => std.bytes.cmp(a, b) }
+    out
+}
+
+struct Dent { name: [u8], dir: bool }
+
+fn dent(buf: [u8], mut at: u64) -> Dent {
+    let start = at
+    at += std.bytes.load_u16_le(buf, start + 16).to_u64()
+    Dent { name: buf[start + 19..std.bytes.find_byte(buf, start + 19, at, 0)], dir: buf[start + 18] == 4 }
+}

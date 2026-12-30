@@ -71,7 +71,7 @@ class Peer:
         self.send(END, struct.pack("<IB", token, ok))
 
 
-@pytest.fixture(params=["rust", "goose", "c"])
+@pytest.fixture(params=BIN)
 def node(tmp_path, request):
     port = free_port()
     n = Node(request.param, tmp_path / "a", "aaa", port, "bbb", free_port())

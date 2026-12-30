@@ -11,10 +11,15 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = {"rust": Path(os.environ.get("RUST_BIN", ROOT / "rust/target/release/mini-sync")),
-       "goose": Path(os.environ.get("GOOSE_BIN", ROOT / "goose/mini-sync")),
-       "c": Path(os.environ.get("C_BIN", ROOT / "c/mini-sync"))}
-PAIRS = [("rust", "rust"), ("goose", "goose"), ("c", "c"), ("rust", "goose"), ("goose", "rust"), ("rust", "c"), ("c", "goose")]
+PLACES = {"rust": "rust/target/release/mini-sync", "goose": "goose/mini-sync", "c": "c/mini-sync", "blood": "blood/mini-sync",
+          "v": "v/mini-sync", "c0": "c0/mini-sync"}
+KINDS = os.environ.get("KINDS", " ".join(PLACES)).split()
+BIN = {k: Path(os.environ.get(f"{k.upper()}_BIN", ROOT / PLACES[k])) for k in KINDS}
+PAIRS = [("rust", "rust"), ("goose", "goose"), ("c", "c"), ("rust", "goose"), ("goose", "rust"), ("rust", "c"), ("c", "goose"),
+         ("blood", "blood"), ("blood", "rust"), ("c", "blood"),
+         ("v", "v"), ("v", "rust"), ("goose", "v"),
+         ("c0", "c0"), ("c0", "rust"), ("v", "c0")]
+PAIRS = [p for p in PAIRS if set(p) <= set(KINDS)]
 
 
 def until(cond, what="", timeout=30):

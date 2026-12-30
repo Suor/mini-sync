@@ -1,0 +1,352 @@
+/// Соединение с пиром: приветствие, индекс, запросы файлов.
+namespace ms
+
+/// Очередь на отправку держится короткой, чтобы правка не ждала большой файл.
+const OUT_HIGH: u64 = 256 << 10
+const CHUNK: u64 = 256 << 10
+/// Сколько мелкого содержимого уходит вслед за объявлением, не дожидаясь запроса: на далёкой связи он стоит дороже.
+const PUSH: u64 = 256 << 10
+
+const HELLO: u8 = 1
+const ENTRIES: u8 = 2
+const SYNCED: u8 = 3
+const REQUEST: u8 = 4
+const DATA: u8 = 5
+const END: u8 = 6
+const CONTENT: u8 = 7
+const PROTOCOL: str = "mini-sync 2"
+
+@derive(Copy)
+struct Peer {
+    fd: i32 = -1
+    connected: bool = false
+    incoming: bool = false
+    epoch: u64 = 0
+    /// Первый проход по индексу: следующая запись; потом шлётся changed.
+    cursor: u64 = 0
+    end: u64 = 0
+    full: bool = false
+    acked: u64 = 0
+    /// Номер последнего SYNCED.
+    sent_seq: Option<u64> = .None
+    synced: Option<u64> = .None
+}
+
+/// Файл, который пир попросил. Хеши того, что у него уже есть, — в serve_hashes.
+@derive(Copy)
+struct Serve { token: u32, id: u32 = NIL, fd: i32 = -1, m: Meta = .{}, hashes: u64, count: u64, off: u64 = 0 }
+
+fn Sync.frame(mut s: Sync, kind: u8) -> u64 {
+    let at = s.outb.len()
+    s.outb.push_u32_le(0)
+    s.outb.push(kind)
+    at
+}
+fn Sync.end_frame(mut s: Sync, at: u64) { s.outb.put_u32_le(at, (s.outb.len() - at - 4).to_u32()) }
+fn Sync.queued(s: Sync) -> u64 { s.outb.len() - s.out_head }
+
+fn Sync.greet(mut s: Sync) {
+    s.peer.connected = true
+    let at = s.frame(HELLO)
+    put_text(mut s.outb, PROTOCOL)
+    put_text(mut s.outb, s.conf.us.name)
+    s.outb.push_u64_le(s.log.epoch)
+    s.outb.push_u64_le(s.log.peer_epoch)
+    s.outb.push_u64_le(s.log.peer_seq)
+    for f in s.conf.folders { put_text(mut s.outb, f.name) }
+    s.end_frame(at)
+}
+
+/// keep: принятое ещё годится.
+fn Sync.disconnect(mut s: Sync, code: i64, keep: bool) needs { Sys } {
+    if !keep { s.drop_partial() }
+    if s.peer.fd < 0 { return }
+    if s.greeted { say("peer disconnected: ${why(code)}") }
+    Sys.close(s.peer.fd)
+    for i in s.serve_head..s.serves.len() { if s.serves[i].fd >= 0 { Sys.close(s.serves[i].fd) } }
+    s.peer = .{}
+    s.greeted = false
+    s.peer_map.clear()
+    s.in_len = 0
+    s.outb.clear()
+    s.out_head = 0
+    s.clear_serves()
+    s.changed.clear()
+    s.changed_head = 0
+    s.reset_needs(keep)
+    s.log.save()
+}
+
+fn Sync.clear_serves(mut s: Sync) {
+    s.serves.clear()
+    s.serve_hashes.clear()
+    s.serve_head = 0
+}
+
+fn Sync.receive_all(mut s: Sync) needs { Sys } fails { Err } {
+    let buf = std.mem.take(mut s.inb)
+    let r = try s.receive_into(mut buf)
+    s.inb = if s.in_len == 0 && buf.len() > 1 << 20 { [] } else { move buf }
+    if r is .Err(e) { fail e }
+}
+
+fn Sync.receive_into(mut s: Sync, mut buf: Vec<u8>) needs { Sys } fails { Err } {
+    let total: u64 = 0
+    while total < 4 << 20 {
+        // Начало недочитанного двигается редко: копировать его при каждом чтении заметно.
+        if s.in_head > 2 * CHUNK {
+            buf.copy_within(0, s.in_head, s.in_len)
+            s.in_head = 0
+        }
+        let start = s.in_head + s.in_len
+        if buf.len() < start + CHUNK { buf.resize_u8(start + CHUNK, 0) }
+        let b = buf.slice_mut(start, start + CHUNK)
+        let n = Sys.recv(s.peer.fd, mut b)
+        if n == EAGAIN { break }
+        if n <= 0 { fail Err { code: if n == 0 { E_CLOSED } else { n } } }
+        s.in_len += n.to_u64()
+        total += n.to_u64()
+        let c = Cur { b: buf[s.in_head..s.in_head + s.in_len] }
+        let done: u64 = 0
+        while c.left() >= 4 {
+            let size = c.u32().to_u64()
+            if size == 0 || size > 256 << 20 { fail Err { code: E_TORN } }
+            if size > c.left() { break }
+            s.message(c.take(size))?
+            done = c.at
+        }
+        s.in_len -= done
+        s.in_head = if s.in_len > 0 { s.in_head + done } else { 0 }
+    }
+}
+
+fn Sync.on_hello(mut s: Sync, b: [u8], mut c: Cur) needs { Sys } fails { Err } {
+    let hello = c.text()
+    let name = c.text()
+    let ours: [u8] = PROTOCOL
+    if b[hello.0..hello.1] != ours || b[name.0..name.1] != s.conf.peer.name { fail Err { code: E_WRONG } }
+    s.peer.epoch = c.u64()
+    s.peer.full = c.u64() != s.log.epoch
+    let acked = c.u64()
+    s.peer.acked = if s.peer.full { 0 } else { acked }
+    while c.left() > 0 {
+        let folder = c.text()
+        s.peer_map.push(folder_named(s.conf.folders, b[folder.0..folder.1]))
+    }
+    s.peer.cursor = s.conf.folders.len()
+    s.peer.end = s.ix.ents.len()
+    s.changed.clear()
+    s.changed_head = 0
+    s.push_left = PUSH
+    s.greeted = true
+    say("peer connected")
+    if s.log.bloated() { s.log.compact(s.ix, s.conf.folders, s.peer.acked) }
+}
+
+fn Sync.folder_here(s: Sync, theirs: u16) -> Option<u32> {
+    if s.peer_map.get_cloned(theirs.to_u64()) is .Some(.Some(f)) { .Some(f.to_u32()) } else { .None }
+}
+
+fn Sync.on_request(mut s: Sync, b: [u8], mut c: Cur) {
+    let token = c.u32()
+    let folder = s.folder_here(c.u16())
+    let ver = c.ver()
+    let p = c.text()
+    let path = b[p.0..p.1]
+    let r = Serve { token, hashes: s.serve_hashes.len(), count: c.left() / 8 }
+    for _ in 0..r.count { s.serve_hashes.push(c.u64()) }
+    if folder is .Some(f) && fits(path) {
+        let id = s.ix.intern_path(f, path)
+        if s.ix.at(id).ver == ver && s.ix.at(id).kind == FILE {
+            r.id = id
+            r.m = s.ix.meta_of(id)
+        }
+    }
+    s.serves.push(r)
+}
+
+fn Sync.message(mut s: Sync, body: [u8]) needs { Sys } fails { Err } {
+    let c = Cur { b: body, at: 1 }
+    let kind = body[0]
+    if (kind == HELLO) == s.greeted { fail Err { code: E_WRONG } }
+    match kind {
+        HELLO => s.on_hello(body, mut c)?,
+        ENTRIES => {
+            while c.left() > 0 {
+                let r = c.rec()
+                if c.bad { fail Err { code: E_TORN } }
+                if s.folder_here(r.folder) is .Some(f) { s.receive(r, f) }
+            }
+            s.peer.synced = .None
+            s.log.save()
+        }
+        SYNCED => s.peer.synced = .Some(c.u64()),
+        REQUEST => s.on_request(body, mut c),
+        CONTENT => {
+            let folder = s.folder_here(c.u16())
+            let ver = c.ver()
+            let p = c.text()
+            let path = body[p.0..p.1]
+            if !c.bad && folder is .Some(f) && fits(path) {
+                let id = s.ix.intern_path(f, path)
+                s.on_content(id, ver, body[c.at..])
+            }
+        }
+        DATA => {
+            let n = c.u32().to_u64()
+            let off = c.u64().to_i64()
+            if c.bad || n >= s.needs.len() { fail Err { code: E_TORN } }
+            s.on_data(n, off, body[c.at..]) catch {
+                Err { code } => {
+                    s.failed(n, code)
+                    s.needs[n].st = .Broken
+                    s.drop_temp()
+                }
+            }
+        }
+        END => {
+            let n = c.u32().to_u64()
+            let good = c.u8() == 1
+            if c.bad || n >= s.needs.len() { fail Err { code: E_TORN } }
+            s.on_end(n, good) catch {
+                Err { code } => {
+                    s.failed(n, code)
+                    s.drop_temp()
+                }
+            }
+        }
+        _ => fail Err { code: E_TORN },
+    }
+    if c.bad { fail Err { code: E_TORN } }
+}
+
+fn Sync.feed_entry(mut s: Sync, id: u32) -> bool {
+    let e = s.ix.at(id)
+    if e.state != LIVE && e.state != DEAD || !s.peer.full && e.seq <= s.peer.acked { return false }
+    s.ix.encode(mut s.outb, id)
+    true
+}
+
+/// Содержимое без запроса; не вышло — его запросят.
+fn Sync.push_file(mut s: Sync, id: u32) needs { Sys } {
+    let f = s.open_same(id) catch { Err { .. } => return }
+    defer Sys.close(f)
+    let at = s.frame(CONTENT)
+    s.outb.push_u16_le(s.ix.root_of(id).to_u16())
+    put_ver(mut s.outb, s.ix.at(id).ver)
+    put_text(mut s.outb, s.ix.path_of(id))
+    let size = s.ix.at(id).size
+    let m: Meta = .{}
+    let whole = read_into(mut s.outb, f, size, 0) && Sys.fstat(f, mut m) == 0 && m == s.ix.meta_of(id)
+    if whole { s.end_frame(at) } else { s.outb.truncate(at) }
+}
+
+/// Дописывает к out ровно n байт файла; false, если их там столько нет.
+fn read_into(mut out: Vec<u8>, f: i32, n: u64, off: u64) -> bool needs { Sys } {
+    let at = out.len()
+    out.resize_u8(at + n, 0)
+    let b = out.slice_mut(at, at + n)
+    Sys.pread(f, mut b, off.to_i64()) == n.to_i64()
+}
+
+fn Sync.unsent(s: Sync) -> bool { s.peer.cursor < s.peer.end || s.changed_head < s.changed.len() }
+
+/// Наполняет исходящий буфер: сначала индекс, затем файлы по запросам.
+fn Sync.feed(mut s: Sync) needs { Sys } {
+    while s.queued() < OUT_HIGH && s.unsent() {
+        let pushed: Vec<u32> = []
+        let at = s.frame(ENTRIES)
+        while s.outb.len() - at < 64 << 10 && s.unsent() {
+            let first = s.peer.cursor < s.peer.end
+            let id = if first { s.peer.cursor.to_u32() } else { s.changed[s.changed_head] }
+            if first { s.peer.cursor += 1 } else { s.changed_head += 1 }
+            if !s.feed_entry(id) || first && s.peer.full { continue }
+            let e = s.ix.at(id)
+            // Больше BATCH файлов получатель без запроса не примет.
+            let cost = e.size + PUSH / BATCH
+            if e.state != LIVE || e.kind != FILE || e.size > BLOCK || cost > s.push_left { continue }
+            s.push_left -= cost
+            pushed.push(id)
+        }
+        s.end_frame(at)
+        for id in pushed { s.push_file(id) }
+    }
+    if !s.unsent() {
+        s.changed.clear()
+        s.changed_head = 0
+        if !(s.peer.sent_seq is .Some(n) && n == s.ix.last_seq) {
+            s.peer.sent_seq = .Some(s.ix.last_seq)
+            let at = s.frame(SYNCED)
+            s.outb.push_u64_le(s.ix.last_seq)
+            s.end_frame(at)
+            s.push_left = PUSH
+        }
+    }
+    // Совпавшие блоки ничего не добавляют в буфер, поэтому прочитанное ограничено отдельно.
+    let budget: u64 = 32 << 20
+    while s.serve_head < s.serves.len() && s.queued() < OUT_HIGH && budget > 0 {
+        let r = s.serves[s.serve_head]
+        let whole = true
+        let done = s.serve(mut r, mut budget) catch {
+            Err { .. } => {
+                whole = false
+                true
+            }
+        }
+        if !done {
+            s.serves[s.serve_head] = r
+            break
+        }
+        if r.fd >= 0 { Sys.close(r.fd) }
+        let at = s.frame(END)
+        s.outb.push_u32_le(r.token)
+        s.outb.push(flag(whole))
+        s.end_frame(at)
+        s.serve_head += 1
+    }
+    if s.serve_head == s.serves.len() && s.serve_head > 0 { s.clear_serves() }
+    s.drop_dir()
+}
+
+/// Шлёт очередные блоки файла: true — кончился, false — буфер полон.
+fn Sync.serve(mut s: Sync, mut r: Serve, mut budget: u64) -> bool needs { Sys } fails { Err } {
+    if r.id == NIL { fail Err { code: E_CHANGED } }
+    if r.fd < 0 { r.fd = s.open_same(r.id)? }
+    while r.off < r.m.size {
+        if s.queued() >= OUT_HIGH || budget == 0 { return false }
+        let n = std.num.min(r.m.size - r.off, BLOCK)
+        budget -= std.num.min(budget, n)
+        let at = s.frame(DATA)
+        s.outb.push_u32_le(r.token)
+        s.outb.push_u64_le(r.off)
+        let body = s.outb.len()
+        let whole = read_into(mut s.outb, r.fd, n, r.off)
+        let i = r.off / BLOCK
+        let same = whole && i < r.count && s.serve_hashes[r.hashes + i] == std.hash.xxh64(s.outb[body..], 0)
+        if same || !whole { s.outb.truncate(at) } else { s.end_frame(at) }
+        if !whole { break }
+        r.off += n
+    }
+    let m: Meta = .{}
+    // Недочитанное из-за ошибки диска целым не назвать.
+    if r.off < r.m.size || Sys.fstat(r.fd, mut m) < 0 || m != r.m {
+        s.mark_dirty(r.id)
+        fail Err { code: E_CHANGED }
+    }
+    true
+}
+
+fn Sync.send_all(mut s: Sync) needs { Sys } fails { Err } {
+    while s.out_head < s.outb.len() {
+        let n = Sys.send(s.peer.fd, s.outb[s.out_head..])
+        if n == EAGAIN { break }
+        s.out_head += ok(n)?.to_u64()
+    }
+    if s.out_head == s.outb.len() {
+        s.outb.clear()
+        s.out_head = 0
+    } else if s.out_head > OUT_HIGH {
+        s.outb.consume(s.out_head)
+        s.out_head = 0
+    }
+}

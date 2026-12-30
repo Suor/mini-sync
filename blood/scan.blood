@@ -1,0 +1,479 @@
+/// Локальные изменения: события inotify и сверка каталогов с индексом.
+namespace ms
+
+const IN_MODIFY: u32 = 0x2
+const IN_ATTRIB: u32 = 0x4
+const IN_CLOSE_WRITE: u32 = 0x8
+const IN_MOVED_FROM: u32 = 0x40
+const IN_MOVED_TO: u32 = 0x80
+const IN_CREATE: u32 = 0x100
+const IN_DELETE: u32 = 0x200
+const IN_MOVE_SELF: u32 = 0x800
+const IN_Q_OVERFLOW: u32 = 0x4000
+const IN_IGNORED: u32 = 0x8000
+const IN_ONLYDIR: u32 = 0x1000000
+const IN_EXCL_UNLINK: u32 = 0x4000000
+const IN_ISDIR: u32 = 0x40000000
+
+/// Подкаталог, до которого ещё не дошла сверка.
+@derive(Copy)
+struct Sub { id: u32, gate: Gate }
+
+/// Последний открытый каталог: подряд идущие соседи открывают его один раз.
+@derive(Copy)
+struct Opened { id: u32 = NIL, fd: i32 = -1 }
+
+fn is_temp(name: [u8]) -> bool {
+    name.starts_with(b".mini-sync.")
+        || name.ends_with(b".tmp") && (name.starts_with(b".syncthing.") || name.starts_with(b"~syncthing~"))
+}
+
+fn Sync.stop_folder(mut s: Sync, f: u64, reason: str) {
+    s.conf.folders[f].stopped = true
+    s.conf.folders[f].err = reason.clone()
+}
+
+fn Sync.root(s: Sync, id: u32) -> view Folder { s.conf.folders[s.ix.root_of(id).to_u64()] }
+
+fn Sync.log_entry(mut s: Sync, id: u32) { s.log.entry(s.ix, id) }
+
+fn Sync.announce(mut s: Sync, id: u32) {
+    s.ix.last_seq += 1
+    s.ix.ents[id.to_u64()].seq = s.ix.last_seq
+    if s.greeted { s.changed.push(id) }
+    s.log_entry(id)
+}
+
+fn Sync.bump(mut s: Sync, id: u32) needs { Sys } {
+    let mine = s.ix.at(id).ver[s.me]
+    s.ix.ents[id.to_u64()].ver[s.me] = std.num.max(Sys.now_secs().to_u32(), mine.wrapping_add(1))
+    s.announce(id)
+}
+
+fn Sync.watch(mut s: Sync, id: u32, dir: i32) needs { Sys } {
+    // Через открытый каталог, а не по пути: наблюдение встаёт ровно на тот inode, который читаем.
+    let mask = IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO
+        | IN_MOVE_SELF | IN_EXCL_UNLINK | IN_ONLYDIR
+    let wd = Sys.watch(s.ino, "/proc/self/fd/$dir", mask)
+    if wd < 0 {
+        s.watch_err = wd
+        return
+    }
+    let w = wd.to_u64()
+    while s.wds.len() <= w { s.wds.push(NIL) }
+    let old = s.wds[w]
+    if old != NIL && old != id { s.ix.ents[old.to_u64()].wd = -1 }
+    s.wds[w] = id
+    s.ix.ents[id.to_u64()].wd = wd.to_i32()
+}
+
+/// Снимает наблюдение со всего поддерева: уехавший каталог сохраняет старые wd.
+fn Sync.unwatch(mut s: Sync, id: u32) needs { Sys } {
+    let wd = s.ix.at(id).wd
+    s.ix.ents[id.to_u64()].wd = -1
+    if wd >= 0 && s.wds[wd.to_u64()] == id {
+        s.wds[wd.to_u64()] = NIL
+        Sys.unwatch(s.ino, wd)
+    }
+    let c = s.ix.at(id).child
+    while c != NIL {
+        if s.ix.at(c).kind == DIR { s.unwatch(c) }
+        c = s.ix.at(c).next
+    }
+}
+
+fn Sync.bury(mut s: Sync, id: u32) needs { Sys } {
+    let i = id.to_u64()
+    if s.ix.ents[i].state == LIVE {
+        s.ix.ents[i].state = DEAD
+        s.ix.ents[i].size = 0
+        s.ix.ents[i].mtime = Sys.now()
+        s.bump(id)
+    }
+    if s.ix.ents[i].wd >= 0 { s.unwatch(id) }
+    s.bury_children(id)
+}
+
+fn Sync.bury_children(mut s: Sync, id: u32) needs { Sys } {
+    let c = s.ix.at(id).child
+    while c != NIL {
+        s.bury(c)
+        c = s.ix.at(c).next
+    }
+}
+
+fn Sync.hide(mut s: Sync, id: u32) needs { Sys } {
+    if s.ix.at(id).state == LIVE {
+        s.ix.ents[id.to_u64()].state = HIDDEN
+        s.log_entry(id)
+    }
+    s.unwatch(id)
+    let c = s.ix.at(id).child
+    while c != NIL {
+        s.hide(c)
+        c = s.ix.at(c).next
+    }
+}
+
+fn Sync.revive(mut s: Sync, start: u32) needs { Sys } {
+    let id = start
+    while s.ix.at(id).state == DEAD {
+        s.ix.set(id, LIVE, Meta { mode: s.ix.at(id).mode, kind: DIR }, b"")
+        s.bump(id)
+        id = s.ix.at(id).parent
+    }
+}
+
+fn Sync.observe(mut s: Sync, id: u32, m: Meta, dir: i32, name: [u8]) needs { Sys } {
+    let i = id.to_u64()
+    if m.kind == DIR && s.ix.ents[i].kind == DIR && s.ix.ents[i].state == DEAD {
+        // Удалённый пиром каталог остаётся на диске из-за игнорируемого внутри; оживит его только новое содержимое.
+        s.ix.ents[i].mode = m.mode
+        return
+    }
+    let n = if m.kind == LINK { std.num.max(Sys.readlink(dir, name, mut s.link), 0).to_u64() } else { 0 }
+    let swapped = false
+    if s.ix.ents[i].state == LIVE {
+        let was = s.ix.meta_of(id)
+        let fresh = was.ino == 0 && m.ino != 0
+        if fresh { was.ino = m.ino }
+        if was == m && s.ix.target_of(id) == s.link[..n] {
+            if fresh {
+                s.ix.ents[i].ino = m.ino
+                s.log_entry(id)
+            }
+            return
+        }
+        swapped = m.kind == FILE && was.size == m.size && was.mtime == m.mtime
+            && (was.ino != m.ino || s.ix.ents[i].mode & SWAPPED != 0)
+        if s.ix.ents[i].kind == DIR && m.kind != DIR {
+            s.bury_children(id)
+            s.unwatch(id)
+        }
+    }
+    s.ix.set(id, LIVE, m, s.link[..n])
+    if swapped { s.ix.ents[i].mode |= SWAPPED }
+    s.bump(id)
+}
+
+fn enter(mut path: Vec<u8>, base: u64, name: [u8]) {
+    path.truncate(base)
+    if base > 0 { path.push('/') }
+    path.push_bytes(name)
+}
+
+fn Sync.has_live_child(s: Sync, id: u32) -> bool {
+    let c = s.ix.at(id).child
+    while c != NIL {
+        if s.ix.at(c).state == LIVE { return true }
+        c = s.ix.at(c).next
+    }
+    false
+}
+
+/// Разбирает одно имя каталога; его путь — в path, подкаталоги складывает в subs.
+fn Sync.scan_name(mut s: Sync, f: u64, id: u32, dir: i32, e: Dent, up: Gate) needs { Sys } {
+    let g = s.conf.rules.step(s.conf.folders[f].rules, up, s.path, e.dir)
+    if g is .Shut {
+        let known = s.ix.find_child(id, e.name)
+        if known != NIL { s.hide(known) }
+        return
+    }
+    let m: Meta = .{}
+    if Sys.stat(dir, e.name, mut m) < 0 || m.kind == OTHER { return }
+    let c = s.ix.intern(id, e.name)
+    s.ix.ents[c.to_u64()].seen = true
+    s.observe(c, m, dir, e.name)
+    if m.kind == DIR { s.subs.push(Sub { id: c, gate: g }) }
+}
+
+/// true, если в каталоге ничего нет.
+fn Sync.read_dir(mut s: Sync, f: u64, id: u32, dir: i32, up: Gate, mut dents: Vec<u8>) -> bool needs { Sys } fails { Err } {
+    let base = s.path.len()
+    let empty = true
+    while true {
+        let n = ok(Sys.getdents(dir, mut dents))?.to_u64()
+        if n == 0 { break }
+        let at: u64 = 0
+        while at < n {
+            let e = dent(dents, mut at)
+            if e.name == b"." || e.name == b".." { continue }
+            empty = false
+            if is_temp(e.name) {
+                if s.starting && e.name.starts_with(b".mini-sync.") { let _ = Sys.unlink(dir, e.name) }
+                continue
+            }
+            enter(mut s.path, base, e.name)
+            s.scan_name(f, id, dir, e, up)
+        }
+    }
+    s.path.truncate(base)
+    empty
+}
+
+/// Сверяет каталог, путь которого лежит в path; вниз идёт при full и туда, где ещё нет наблюдения.
+fn Sync.scan_dir(mut s: Sync, f: u64, id: u32, dir: i32, up: Gate, full: bool) needs { Sys } fails { Err } {
+    // Наблюдение раньше чтения, иначе созданное между ними потеряется.
+    s.watch(id, dir)
+    let mark = s.subs.len()
+    let base = s.path.len()
+    // Буфер один на всю рекурсию: вглубь она идёт, когда каталог уже прочитан.
+    let dents = std.mem.take(mut s.dents)
+    let got = try s.read_dir(f, id, dir, up, mut dents)
+    s.dents = move dents
+    let empty = match got {
+        .Ok(e) => e,
+        .Err(e) => {
+            s.subs.truncate(mark)
+            fail e
+        }
+    }
+    let c = s.ix.at(id).child
+    while c != NIL {
+        if s.ix.at(c).seen { s.ix.ents[c.to_u64()].seen = false } else { s.bury(c) }
+        c = s.ix.at(c).next
+    }
+    for i in mark..s.subs.len() {
+        let sub = s.subs[i]
+        if !full && s.ix.at(sub.id).wd >= 0 { continue }
+        let below = Sys.open_sub(dir, s.ix.name_of(sub.id)).to_i32()
+        if below < 0 { continue }
+        enter(mut s.path, base, s.ix.name_of(sub.id))
+        let r = try s.scan_dir(f, sub.id, below, sub.gate, full)
+        Sys.close(below)
+        if r is .Err(e) { s.stop_folder(f, why(e.code)) }
+    }
+    // Порциями, пока они в кэше: иначе журнал всей папки копился бы в памяти.
+    if s.log.buf.len() > 64 << 10 { s.log.save() }
+    s.subs.truncate(mark)
+    s.path.truncate(base)
+    if s.ix.at(id).state == DEAD && (empty || s.has_live_child(id)) { s.revive(id) }
+}
+
+fn Sync.open_id(s: Sync, id: u32) -> i64 needs { Sys } { Sys.open_dir(s.root(id).root, s.ix.path_of(id)) }
+
+fn Sync.drop_dir(mut s: Sync) needs { Sys } {
+    if s.opened.fd >= 0 { Sys.close(s.opened.fd) }
+    s.opened = .{}
+}
+
+/// Каталог, в котором лежит id. Живёт до следующего вызова.
+fn Sync.parent_dir(mut s: Sync, id: u32, create: bool) -> i32 needs { Sys } fails { Err } {
+    let p = s.ix.at(id).parent
+    if s.opened.id == p { return s.opened.fd }
+    let r = s.open_id(p)
+    if r == ENOENT && create && s.ix.at(p).parent != p {
+        let above = s.parent_dir(p, true)?
+        let made = Sys.mkdir(above, s.ix.name_of(p))
+        if made < 0 && made != EEXIST { fail Err { code: made } }
+        r = s.open_id(p)
+    }
+    let dir = fd(r)?
+    s.drop_dir()
+    s.opened = Opened { id: p, fd: dir }
+    dir
+}
+
+fn Sync.has_files(s: Sync, f: u64) -> bool {
+    for i in s.conf.folders.len()..s.ix.ents.len() {
+        if s.ix.ents[i].state == LIVE && s.ix.root_of(i.to_u32()).to_u64() == f { return true }
+    }
+    false
+}
+
+/// Каталоги на пути к path.
+fn make_dirs(path: [u8]) needs { Sys } {
+    for i in 1..path.len() { if path[i] == '/' { let _ = Sys.mkdir(CWD, path[..i]) } }
+}
+
+/// Пустой или пропавший корень, в котором были файлы, скорее не подключён, чем очищен.
+fn Sync.alive(mut s: Sync, f: u64) -> bool needs { Sys } {
+    let full = Sys.filled(s.conf.folders[f].root)
+    if full == ENOENT && !s.has_files(f) {
+        make_dirs(s.conf.folders[f].root)
+        let _ = Sys.mkdir(CWD, s.conf.folders[f].root)
+        full = Sys.filled(s.conf.folders[f].root)
+    }
+    if full == 0 && s.has_files(f) {
+        s.stop_folder(f, "folder became empty: not telling the peer to delete everything")
+    } else if full == ENOENT {
+        s.stop_folder(f, "folder disappeared")
+    } else if full < 0 {
+        s.stop_folder(f, why(full))
+    } else if Sys.dev(s.conf.folders[f].root) != Sys.dev(s.dirs.versions) {
+        // Переименование в архив, syncfs пачки и порядок записи журнала верны в пределах одной ФС.
+        s.stop_folder(f, "not on the same filesystem as old versions")
+    } else {
+        return true
+    }
+    false
+}
+
+fn Sync.scan_root(mut s: Sync, f: u64) needs { Sys } fails { Err } {
+    let dir = fd(s.open_id(f.to_u32()))?
+    defer Sys.close(dir)
+    s.path.clear()
+    s.scan_dir(f, f.to_u32(), dir, .Open, true)?
+}
+
+fn Sync.scan_all(mut s: Sync) needs { Sys } {
+    for f in 0..s.conf.folders.len() {
+        if s.conf.folders[f].stopped || !s.alive(f) { continue }
+        s.scan_root(f) catch { Err { code } => s.stop_folder(f, why(code)) }
+    }
+    s.rescan = false
+    s.starting = false
+    s.log.save()
+}
+
+fn Sync.mark_dirty(mut s: Sync, id: u32) needs { Sys } {
+    s.last_event = Sys.mono()
+    if s.first_event < 0 { s.first_event = s.last_event }
+    if s.ix.at(id).dirty { return }
+    s.ix.ents[id.to_u64()].dirty = true
+    s.dirty.push(id)
+}
+
+/// Там важен порядок: ссылка не должна обогнать объекты, на которые указывает.
+fn Index.in_git(ix: Index, id: u32) -> bool {
+    let up = id
+    while ix.at(up).parent != up {
+        up = ix.at(up).parent
+        if ix.name_of(up).ends_with(b".git") { return true }
+    }
+    false
+}
+
+fn Sync.hurry(mut s: Sync, id: u32) needs { Sys } {
+    if s.ix.in_git(id) { return }
+    s.mark_dirty(id)
+    if s.ix.at(id).hot { return }
+    s.ix.ents[id.to_u64()].hot = true
+    s.quick.push(id)
+}
+
+fn Sync.read_events(mut s: Sync) needs { Sys } {
+    let buf = std.mem.take(mut s.events)
+    while true {
+        let n = Sys.read(s.ino, mut buf)
+        if n <= 0 { break }
+        let c = Cur { b: buf[..n.to_u64()] }
+        while c.left() > 0 {
+            let wd = c.u32()
+            let mask = c.u32()
+            let _ = c.u32()
+            let len = c.u32().to_u64()
+            let name = c.take(len)
+            s.on_event(wd, mask, name[..std.bytes.find_byte(name, 0, name.len(), 0)])
+        }
+    }
+    s.events = move buf
+}
+
+fn Sync.on_event(mut s: Sync, wd: u32, mask: u32, name: [u8]) needs { Sys } {
+    if mask & IN_Q_OVERFLOW != 0 {
+        s.rescan = true
+        return
+    }
+    let id = if wd.to_u64() < s.wds.len() { s.wds[wd.to_u64()] } else { NIL }
+    if id == NIL { return }
+    if mask & IN_IGNORED != 0 {
+        s.wds[wd.to_u64()] = NIL
+        s.ix.ents[id.to_u64()].wd = -1
+        s.mark_dirty(s.ix.at(id).parent)
+        return
+    }
+    if mask & IN_MOVE_SELF != 0 && s.ix.at(id).parent == id {
+        s.unwatch(id)
+        s.mark_dirty(id)
+        return
+    }
+    if name.len() == 0 || is_temp(name) { return }
+    let known = s.ix.find_child(id, name)
+    let dir = mask & IN_ISDIR != 0
+    let closed = !dir && mask & IN_CLOSE_WRITE != 0
+    if known != NIL {
+        if dir && mask & IN_MOVED_FROM != 0 { s.unwatch(known) }
+        if !dir && s.ix.at(known).state == LIVE {
+            s.mark_dirty(known)
+            if closed || mask & IN_MOVED_TO != 0 { s.hurry(known) }
+            return
+        }
+    } else if mask & (IN_DELETE | IN_MOVED_FROM) != 0 {
+        return
+    }
+    s.path.clear()
+    s.ix.put_path(mut s.path, id)
+    let base = s.path.len()
+    enter(mut s.path, base, name)
+    if s.conf.rules.gate(s.root(id).rules, s.path, dir) is .Shut { return }
+    s.mark_dirty(id)
+    // Новое имя ждёт удаления старого: вместе с ним получатель возьмёт содержимое у себя.
+    if closed {
+        let file = s.ix.intern(id, name)
+        s.hurry(file)
+    }
+}
+
+/// false — разбираться надо с каталогом над ним.
+fn Sync.scan_one(mut s: Sync, id: u32) -> bool needs { Sys } {
+    let dir = s.parent_dir(id, false) catch { Err { .. } => return false }
+    let m: Meta = .{}
+    let r = Sys.stat(dir, s.ix.name_of(id), mut m)
+    if r < 0 && r != ENOENT || r == 0 && m.kind == DIR { return false }
+    if r < 0 || m.kind == OTHER {
+        s.bury(id)
+        return true
+    }
+    let name = s.ix.name_of(id).to_vec()
+    s.observe(id, m, dir, name)
+    s.revive(s.ix.at(id).parent)
+    true
+}
+
+fn Sync.alive_folders(mut s: Sync) -> Vec<bool> needs { Sys } {
+    let list: Vec<bool> = []
+    for f in 0..s.conf.folders.len() { list.push(!s.conf.folders[f].stopped && s.alive(f)) }
+    list
+}
+
+fn Sync.flush_quick(mut s: Sync) needs { Sys } {
+    let live = s.alive_folders()
+    let list = std.mem.take(mut s.quick)
+    for id in list {
+        if live[s.ix.root_of(id).to_u64()] && !s.scan_one(id) { s.mark_dirty(s.ix.at(id).parent) }
+    }
+    s.drop_dir()
+    s.log.save()
+}
+
+fn Sync.flush_one(mut s: Sync, f: u64, id: u32) needs { Sys } fails { Err } {
+    let dir = fd(s.open_id(id))?
+    defer Sys.close(dir)
+    s.path.clear()
+    s.ix.put_path(mut s.path, id)
+    let up = s.conf.rules.gate(s.conf.folders[f].rules, s.path, true)
+    s.scan_dir(f, id, dir, up, false)?
+}
+
+fn Sync.flush_dirty(mut s: Sync) needs { Sys } {
+    s.first_event = -1
+    let live = s.alive_folders()
+    let list = std.mem.take(mut s.dirty)
+    for id in list {
+        s.ix.ents[id.to_u64()].dirty = false
+        s.ix.ents[id.to_u64()].hot = false
+        let f = s.ix.root_of(id).to_u64()
+        if !live[f] { continue }
+        let up = s.ix.at(id).parent
+        if s.ix.at(id).kind != DIR {
+            if !s.scan_one(id) { s.mark_dirty(up) }
+            continue
+        }
+        s.flush_one(f, id) catch {
+            Err { .. } => if up != id && s.ix.at(id).state == LIVE { s.mark_dirty(up) }
+        }
+    }
+    s.drop_dir()
+    s.log.save()
+}

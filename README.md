@@ -2,9 +2,9 @@
 
 **Linux only**, kernel 5.6 or newer.
 
-Folder sync between two laptops, written three times — in Rust, in [Goose](https://aardappel.github.io/goose/) and in C.
-All three do the same, share the config and the protocol, and any two can be paired. The Rust one is released, the other two
-are kept for comparison.
+Folder sync between two laptops, written six times — in Rust, [Goose](https://aardappel.github.io/goose/), C,
+[Blood](https://blood-lang.org/), [V](https://vlang.io/) and in C without any libraries, not even libc. All six do the same,
+share the config and the protocol, and any two can be paired. The Rust one is released, the others are kept for comparison.
 
 An edited file arrives 10 or more times faster than with Syncthing or Mutagen, on a good network hundreds of times. It takes
 13 to 22 times less memory. With many files it takes 20 to 70 times less CPU than Syncthing and 3 to 5 times less than
@@ -24,6 +24,9 @@ curl -L https://github.com/Suor/mini-sync/releases/latest/download/mini-sync-x86
 cd rust && cargo build --release                  # rust/target/release/mini-sync
 cd goose && goose build main.goose                # goose/mini-sync, Goose v2026.6 or newer
 make -C c                                         # c/mini-sync
+make -C c0                                        # c0/mini-sync, C without libraries
+cd blood && blood build -o mini-sync              # blood/mini-sync, Blood 0.0.26 with Clang 21
+cd v && v -prod -cc gcc -gc none -o mini-sync .   # v/mini-sync, V 0.5.3
 ```
 
 ## Configuration
@@ -115,7 +118,8 @@ Commands: `run`, `status`, `list FOLDER`, `rescan`, and `check`, which shows wha
 
 ## Tests
 
-`test/run` runs the scenarios on seven pairs of versions, `test/bench.py` measures speed, CPU and memory.
+`test/run` runs the scenarios on sixteen pairs of versions, `KINDS="rust c"` leaves only some of them. `test/bench.py`
+measures speed, CPU and memory.
 
 ## Measurements
 
@@ -137,7 +141,7 @@ Simulated networks, seconds, medians. Syncthing waits 10 s after a change by def
 | RSS, 10,000 files | 7 MB | 7 MB | 7 MB | 155 MB | 92 MB |
 
 Good is 300 Mbit/s near and 50 far with no loss, poor is 20 and 10 Mbit/s with 1% and 2% of packets lost; far is 300 ms away.
-Rust, Goose and C are equally fast.
+All six versions are equally fast, see [Six languages](BENCHMARKS.md#six-languages) for what differs.
 
 Changes inside `.git` wait for a second of silence on purpose, so that a ref does not arrive before its objects. The commit
 above is to a repo not touched lately, right after another one Mutagen takes 0.08 s.

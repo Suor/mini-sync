@@ -1,0 +1,49 @@
+/// Чтение и запись little-endian. Нехватка байтов не прерывает разбор, а ставит bad.
+namespace ms
+
+struct Cur { b: [u8], at: u64 = 0, bad: bool = false }
+
+fn Cur.left(c: Cur) -> u64 { c.b.len() - c.at }
+
+fn Cur.take(mut c: Cur, n: u64) -> [u8] {
+    if n > c.left() {
+        c.bad = true
+        c.at = c.b.len()
+        return c.b[..0]
+    }
+    let start = c.at
+    c.at += n
+    c.b[start..start + n]
+}
+
+fn Cur.skip(mut c: Cur, n: u64) -> Option<u64> {
+    if n > c.left() {
+        c.bad = true
+        return .None
+    }
+    c.at += n
+    .Some(c.at - n)
+}
+
+fn Cur.u8(mut c: Cur) -> u8 { if c.skip(1) is .Some(at) { c.b[at] } else { 0 } }
+fn Cur.u16(mut c: Cur) -> u16 { if c.skip(2) is .Some(at) { std.bytes.load_u16_le(c.b, at) } else { 0 } }
+fn Cur.u32(mut c: Cur) -> u32 { if c.skip(4) is .Some(at) { std.bytes.load_u32_le(c.b, at) } else { 0 } }
+fn Cur.u64(mut c: Cur) -> u64 { if c.skip(8) is .Some(at) { std.bytes.load_u64_le(c.b, at) } else { 0 } }
+fn Cur.ver(mut c: Cur) -> [u32; 2] {
+    let a = c.u32()
+    [a, c.u32()]
+}
+/// Границы текста в b: срез через сам курсор не пережил бы следующего чтения.
+fn Cur.text(mut c: Cur) -> (u64, u64) {
+    let n = c.u16().to_u64()
+    if c.skip(n) is .Some(at) { (at, at + n) } else { (0, 0) }
+}
+
+fn put_text(mut out: Vec<u8>, s: [u8]) {
+    out.push_u16_le(s.len().to_u16())
+    out.push_bytes(s)
+}
+fn put_ver(mut out: Vec<u8>, v: [u32; 2]) {
+    out.push_u32_le(v[0])
+    out.push_u32_le(v[1])
+}

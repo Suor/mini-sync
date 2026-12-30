@@ -1,0 +1,231 @@
+/// Настройка: один файл на все машины. Копия последнего годного лежит в state на случай ошибки в нём.
+namespace ms
+
+const PORT: u64 = 22100
+
+/// name — путь от домашнего каталога, у самого домашнего пуст: по нему папку узнают обе стороны.
+struct Folder { name: Vec<u8>, root: Vec<u8>, rules: Rules = .{}, stopped: bool = false, err: str = "" }
+
+@derive(std.Default)
+struct Host { name: Vec<u8> = [], ip: u32 = 0, port: i32 = 0 }
+
+struct Config { us: Host = .{}, peer: Host = .{}, hash: u64 = 0, folders: Vec<Folder> = [], rules: RuleSet = .{} }
+
+/// Где что лежит на этой машине.
+struct Dirs { home: str, state: str, versions: str, file: str }
+
+struct Bad { text: str }
+
+/// Для сообщений: имена бывают и не в UTF-8.
+fn text(s: [u8]) -> str { std.text.from_utf8_lossy(s) }
+
+fn show(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !name.starts_with(b"/") { out.push_str(if name.len() > 0 { "~/" } else { "~" }) }
+    out.push_bytes(name)
+    out
+}
+
+fn trim_slashes(s: [u8]) -> [u8] {
+    let n = s.len()
+    while n > 0 && s[n - 1] == '/' { n -= 1 }
+    s[..n]
+}
+
+/// Часть path ниже каталога dir; пусто, если он не внутри.
+fn below(dir: [u8], path: [u8]) -> [u8] {
+    let n = if dir.ends_with(b"/") { dir.len() - 1 } else { dir.len() }
+    let inside = path.len() > n + 1 && path[..n] == dir[..n] && path[n] == '/'
+    if inside { path[n + 1..] } else { path[path.len()..] }
+}
+
+fn real(path: [u8]) -> Vec<u8> needs { Sys } {
+    let buf = Vec.zeroed_u8(4096)
+    let n = Sys.realpath(path, mut buf)
+    if n < 0 { return path.to_vec() }
+    buf.truncate(n.to_u64())
+    buf
+}
+
+/// `#` начинает примечание в начале строки и после пробела, `\#` — просто знак.
+fn uncomment(line: [u8]) -> [u8] {
+    for i in 0..line.len() {
+        if line[i] == '#' && (i == 0 || std.bytes.is_space(line[i - 1])) { return line[..i].trim_ascii() }
+    }
+    line.trim_ascii()
+}
+
+fn folder_named(list: Vec<Folder>, name: [u8]) -> Option<u64> { list.find_index { f => f.name == name } }
+
+fn parse_folder(list: Vec<Folder>, home: str, head: [u8]) -> Folder needs { Sys } fails { Bad } {
+    let path: Vec<u8> = []
+    for i in 0..head.len() {
+        if head[i] != '\\' || i + 1 == head.len() || head[i + 1] != '#' { path.push(head[i]) }
+    }
+    let start: u64 = 0
+    if path == b"~" || path.view_of().starts_with(b"~/") {
+        start = 1
+        while start < path.len() && path[start] == '/' { start += 1 }
+    } else if path.len() < 2 || path[0] != '/' {
+        fail Bad { text: "unknown section: [${text(path)}]" }
+    }
+    let name = trim_slashes(path[start..]).to_vec()
+    let at: u64 = 0
+    while next_part(name, mut at, '/') is .Some(part) {
+        if part == b"." || part == b".." { fail Bad { text: "folder path has . or .. in it" } }
+    }
+    let full: Vec<u8> = []
+    if !name.view_of().starts_with(b"/") {
+        full.push_str(home)
+        if name.len() > 0 { full.push('/') }
+    }
+    full.push_bytes(name)
+    let root = real(full)
+    if list.any({ f => f.root == root }) { fail Bad { text: "duplicate folder ${text(head)}" } }
+    Folder { name, root }
+}
+
+fn parse_port(s: [u8]) -> Option<i32> {
+    let n: u64 = 0
+    for ch in s {
+        if ch < '0' || ch > '9' { return .None }
+        n = n * 10 + (ch - '0').to_u64()
+        if n > 65535 { return .None }
+    }
+    if s.len() > 0 { .Some(n.to_i32()) } else { .None }
+}
+
+/// Порт указывают, только если он не обычный.
+fn parse_host(hosts: Vec<Host>, line: [u8]) -> Host needs { Sys } fails { Bad } {
+    let eq = std.bytes.find_byte(line, 0, line.len(), '=')
+    if eq == line.len() { fail Bad { text: "expected: name = address" } }
+    let name = line[..eq].trim_ascii()
+    let addr = line[eq + 1..].trim_ascii()
+    if hosts.any({ h => h.name == name }) { fail Bad { text: "duplicate host ${text(name)}" } }
+    let colon = std.bytes.find_byte(addr, 0, addr.len(), ':')
+    let ip = Sys.ip(addr[..colon])
+    let port = if colon == addr.len() { Option.Some(PORT.to_i32()) } else { parse_port(addr[colon + 1..]) }
+    if ip >= 0 && port is .Some(p) { return Host { name: name.to_vec(), ip: ip.to_u32(), port: p } }
+    fail Bad { text: "expected an IPv4 address, not ${text(addr)}" }
+}
+
+@derive(Copy)
+enum Section { None, Hosts, Ignore, Folder }
+
+struct Parser { section: Section = .None, hosts: Vec<Host> = [], common: Vec<Pat> = [], out: Config = .{} }
+
+fn parse_line(mut p: Parser, home: str, line: [u8]) needs { Sys } fails { Bad } {
+    if line.len() > 1 && line[0] == '[' && line.ends_with(b"]") {
+        let head = line[1..line.len() - 1]
+        if head == b"hosts" {
+            p.section = .Hosts
+        } else if head == b"ignore" {
+            p.section = .Ignore
+        } else {
+            p.section = .Folder
+            let f = parse_folder(p.out.folders, home, head)?
+            f.rules = .{ lo: p.out.rules.pats.len(), hi: p.out.rules.pats.len() }
+            p.out.folders.push(f)
+        }
+        return
+    }
+    match p.section {
+        .None => fail Bad { text: "line before the first section" },
+        .Hosts => {
+            let h = parse_host(p.hosts, line)?
+            p.hosts.push(h)
+        }
+        .Ignore => {
+            if !p.out.rules.add(line) { fail Bad { text: "unsupported rule: ${text(line)}" } }
+            let .Some(last) = p.out.rules.pats.try_pop() else { return }
+            if !last.open { fail Bad { text: "[ignore] lines go without !" } }
+            last.open = false
+            p.common.push(last)
+        }
+        .Folder => {
+            if !p.out.rules.add(line) { fail Bad { text: "unsupported rule: ${text(line)}" } }
+            let f = p.out.folders.len() - 1
+            p.out.folders[f].rules.hi = p.out.rules.pats.len()
+        }
+    }
+}
+
+/// Правила общие, затем свои; закрыты и другие папки внутри этой.
+fn finish_folder(mut c: Config, f: u64, common: Vec<Pat>, own_dirs: [Vec<u8>]) fails { Bad } {
+    let own = c.folders[f].rules
+    let all: Rules = .{ lo: c.rules.pats.len() }
+    for p in common { c.rules.pats.push(p) }
+    all.hi = c.rules.pats.len()
+    // Скорее всего, хотели «только это», а синхронизировалось бы всё.
+    if own.hi > own.lo && c.rules.pats[own.lo].open {
+        let first = c.rules.text_of(c.rules.pats[own.lo])
+        if c.rules.gate(all, first, true) is .Open {
+            fail Bad { text: "[${text(show(c.folders[f].name))}]: ${text(first)} is synced anyway; to sync only what is named, start with !/*" }
+        }
+    }
+    for i in own.lo..own.hi {
+        let p = c.rules.pats[i]
+        c.rules.pats.push(p)
+    }
+    all.hi = c.rules.pats.len()
+    all.apart_lo = c.rules.aparts.len()
+    for other in c.folders { c.rules.add_apart(below(c.folders[f].root, other.root)) }
+    for dir in own_dirs { c.rules.add_apart(below(c.folders[f].root, dir)) }
+    all.apart_hi = c.rules.aparts.len()
+    c.folders[f].rules = all
+}
+
+fn parse(file: str, body: [u8], own_name: [u8], dirs: Dirs) -> Config needs { Sys } fails { Bad } {
+    let p: Parser = .{}
+    let at: u64 = 0
+    let n: u64 = 0
+    while next_part(body, mut at, '\n') is .Some(raw) {
+        n += 1
+        let line = uncomment(raw)
+        if line.len() > 0 {
+            parse_line(mut p, dirs.home, line) catch { Bad { text: why } => fail Bad { text: "$file:$n: $why" } }
+        }
+    }
+    let Parser { hosts, common, out: c, .. } = move p
+    let .Some(own) = hosts.find_index({ h => h.name == own_name }) else {
+        fail Bad { text: "$file: this machine, ${text(own_name)}, is not in [hosts]" }
+    }
+    if hosts.len() != 2 { fail Bad { text: "$file: [hosts] should have exactly two machines for now" } }
+    if c.folders.len() == 0 { fail Bad { text: "$file: no folders" } }
+    let own_dirs: Vec<Vec<u8>> = [real(dirs.state), real(dirs.versions)]
+    for f in 0..c.folders.len() {
+        finish_folder(mut c, f, common, own_dirs) catch { Bad { text: why } => fail Bad { text: "$file: $why" } }
+    }
+    c.us = std.mem.take(mut hosts[own])
+    c.peer = std.mem.take(mut hosts[1 - own])
+    c.hash = std.hash.xxh64(body, 0)
+    c
+}
+
+fn read_config(file: str, mut body: Vec<u8>) needs { Sys } fails { Bad } {
+    read_file(file, mut body) catch { Err { .. } => fail Bad { text: "$file: cannot read" } }
+}
+
+/// Файл без последствий для работающей программы.
+fn draft_config(file: str, own_name: [u8], dirs: Dirs) -> Config needs { Sys } fails { Bad } {
+    let body: Vec<u8> = []
+    read_config(file, mut body)?
+    parse(file, body, own_name, dirs)?
+}
+
+fn Dirs.active(d: Dirs) -> str { "${d.state}/config" }
+
+/// Последняя годная настройка, если такая уже была.
+fn current_config(own_name: [u8], dirs: Dirs) -> Option<Config> needs { Sys } fails { Bad } {
+    if !exists(dirs.active()) { return .None }
+    .Some(draft_config(dirs.active(), own_name, dirs)?)
+}
+
+/// Читает файл и, если он годен, запоминает его.
+fn load_config(own_name: [u8], dirs: Dirs) -> Config needs { Sys } fails { Bad } {
+    let body: Vec<u8> = []
+    read_config(dirs.file, mut body)?
+    let c = parse(dirs.file, body, own_name, dirs)?
+    write_atomic(dirs.active(), body) catch { Err { .. } => fail Bad { text: "${dirs.active()}: cannot write" } }
+    c
+}

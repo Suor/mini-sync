@@ -1,0 +1,502 @@
+/// mini-sync: один поток, poll на события ФС, пира и управляющий сокет.
+namespace ms
+
+const SETTLE: i64 = 1000
+const SETTLE_MAX: i64 = 10000
+/// Очередь inotify читается не чаще: ядро склеивает повторы, пока её не читают. После затишья шаг растёт от нуля.
+const EVENTS_EVERY: i64 = 250
+const RECONNECT: i64 = 15000
+const TICK: i64 = 60000
+const RESCAN: i64 = 3600000
+const CLEANUP: i64 = 86400000
+
+const POLLIN: i16 = 1
+const POLLOUT: i16 = 4
+
+/// Всё состояние работающей программы.
+struct Sync {
+    conf: Config
+    dirs: Dirs
+    config_err: str = ""
+    /// Наш номер в парах версий: у старшего по имени 1.
+    me: u64
+    ix: Index = .{}
+    log: Journal = .{}
+
+    // scan
+    ino: i32 = -1
+    wds: Vec<u32> = []
+    watch_err: i64 = 0
+    dirty: Vec<u32> = []
+    /// Файлы, дописанные до конца: уходят без паузы.
+    quick: Vec<u32> = []
+    first_event: i64 = -1
+    last_event: i64 = 0
+    rescan: bool = false
+    starting: bool = true
+    greeted: bool = false
+    /// Записи, изменённые после первого прохода; шлются по порядку.
+    changed: Vec<u32> = []
+    changed_head: u64 = 0
+    /// Общие для всей рекурсии: у каждого уровня свой хвост.
+    subs: Vec<Sub> = []
+    path: Vec<u8> = []
+    dents: Vec<u8>
+    events: Vec<u8>
+    link: Vec<u8>
+    opened: Opened = .{}
+
+    // pull
+    needs: Vec<Need> = []
+    targets: Vec<u8> = []
+    open_needs: u64 = 0
+    next_need: u64 = 0
+    dels: Vec<u64> = []
+    /// Удаляемые файлы по размеру и mtime: пир мог их переименовать.
+    gone: Map<(u64, i64), u32>
+    asked: u64 = 0
+    asked_bytes: u64 = 0
+    /// Файл, который сейчас пишется.
+    temp: Option<Temp> = .None
+    ready: Vec<Temp> = []
+    ready_bytes: u64 = 0
+    /// Пришло без запроса, большой файл впереди него не задержит.
+    pushed_in: bool = false
+    partial: Option<Partial> = .None
+    scratch: Vec<u8>
+
+    // net
+    peer: Peer = .{}
+    /// Номер папки у пира → у нас.
+    peer_map: Vec<Option<u64>> = []
+    inb: Vec<u8> = []
+    in_head: u64 = 0
+    in_len: u64 = 0
+    outb: Vec<u8> = []
+    out_head: u64 = 0
+    serves: Vec<Serve> = []
+    serve_head: u64 = 0
+    serve_hashes: Vec<u64> = []
+    push_left: u64 = 0
+}
+
+fn column(mut out: Vec<u8>, s: [u8], width: u64) {
+    out.push_bytes(s)
+    for _ in s.len()..std.num.max(width, s.len()) { out.push(' ') }
+}
+
+@derive(Copy)
+struct Counts { files: u64 = 0, need: u64 = 0, errors: u64 = 0, conflicts: u64 = 0 }
+
+fn Sync.put_status(s: Sync, mut out: Vec<u8>) {
+    let watches = s.wds.count { id => id != NIL }
+    let quiet = s.peer.synced is .Some(_) && !s.unsent() && s.changed.len() == 0 && s.outb.len() == 0
+    let state = if !s.greeted { "offline" } else if quiet { "online" } else { "syncing" }
+    out.push_str("peer=$state watches=$watches pending=${s.dirty.len()}\n")
+    if s.config_err.len() > 0 { out.push_str("    previous config stays in force: ${s.config_err}\n") }
+    if s.watch_err < 0 { out.push_str("    inotify: errno ${-s.watch_err}\n") }
+    let folders = s.conf.folders.len()
+    let sums = Vec.filled(folders, Counts {})
+    let copies: Vec<u32> = []
+    let any = s.ix.names_have(b".sync-conflict-")
+    // Соседи обычно из одного каталога.
+    let up = NIL
+    let f: u64 = 0
+    for i in folders..s.ix.ents.len() {
+        let id = i.to_u32()
+        if s.ix.at(id).state != LIVE || s.ix.at(id).kind == DIR { continue }
+        if s.ix.at(id).parent != up {
+            up = s.ix.at(id).parent
+            f = s.ix.root_of(id).to_u64()
+        }
+        sums[f].files += 1
+        if any && has_text(s.ix.name_of(id), b".sync-conflict-") {
+            sums[f].conflicts += 1
+            copies.push(id)
+        }
+    }
+    for n in s.needs {
+        if n.st is .Done { continue }
+        let f = s.ix.root_of(n.id).to_u64()
+        sums[f].need += 1
+        if n.st is .Failed { sums[f].errors += 1 }
+    }
+    for f in 0..folders {
+        let d = s.conf.folders[f]
+        let c = sums[f]
+        column(mut out, show(d.name), 32)
+        column(mut out, if d.stopped { " stopped" } else { " ok" }, 11)
+        out.push_str(" files=")
+        column(mut out, "${c.files}", 7)
+        out.push_str(" need=")
+        column(mut out, "${c.need}", 5)
+        out.push_str(" errors=${c.errors}")
+        if c.conflicts > 0 { out.push_str("  conflicts=${c.conflicts} ⚠ RESOLVE") }
+        out.push('\n')
+        if d.stopped { out.push_str("    ${d.err}\n") }
+        for id in copies {
+            if s.ix.root_of(id).to_u64() != f { continue }
+            out.push_str("    ")
+            s.ix.put_path(mut out, id)
+            out.push('\n')
+        }
+        for n in s.needs {
+            if !(n.st is .Failed) || s.ix.root_of(n.id).to_u64() != f { continue }
+            out.push_str("    ")
+            s.ix.put_path(mut out, n.id)
+            out.push_str(": ${why(n.err)}\n")
+        }
+    }
+}
+
+fn Sync.put_list(s: Sync, mut out: Vec<u8>, name: [u8]) {
+    let .Some(f) = folder_named(s.conf.folders, name) else { return }
+    for i in s.conf.folders.len()..s.ix.ents.len() {
+        let id = i.to_u32()
+        if s.ix.at(id).state != LIVE || s.ix.root_of(id).to_u64() != f { continue }
+        s.ix.put_path(mut out, id)
+        out.push_str(if s.ix.at(id).kind == DIR { "/\n" } else { "\n" })
+    }
+}
+
+fn Sync.control(mut s: Sync, client: i32) needs { Sys } {
+    defer Sys.close(client)
+    let buf = Vec.zeroed_u8(8192)
+    let len: u64 = 0
+    while len < buf.len() && !has(buf[..len], '\n') {
+        let b = buf.slice_mut(len, buf.len())
+        let n = Sys.read(client, mut b)
+        if n <= 0 { break }
+        len += n.to_u64()
+    }
+    let line = buf[..len].trim_ascii()
+    let gap = std.bytes.find_byte(line, 0, line.len(), ' ')
+    let cmd = line[..gap]
+    let out: Vec<u8> = []
+    if cmd == b"status" {
+        s.put_status(mut out)
+    } else if cmd == b"rescan" {
+        s.rescan = true
+        out.push_str("ok\n")
+    } else if cmd == b"list" {
+        s.put_list(mut out, line[std.num.min(gap + 1, line.len())..])
+    } else {
+        out.push_str("?\n")
+    }
+    let _ = Sys.write(client, out)
+}
+
+/// Прореживает архив: первый час — по версии на 30 с, сутки — на час, месяц — на день, старше — ничего.
+fn clean_versions(dir: [u8]) needs { Sys } {
+    let now = Sys.now_secs()
+    // Имена идут по порядку, поэтому версии одного файла — от старых к новым.
+    let kept: Map<u64, i64> = .new()
+    for name in list_dir(dir) {
+        let full = dir.to_vec()
+        full.push('/')
+        full.push_bytes(name)
+        if is_dir(full) {
+            clean_versions(full)
+            // Уйдёт только пустой.
+            let _ = Sys.rmdir(CWD, full)
+            continue
+        }
+        let .Some(i) = std.bytes.rfind_byte(name, '~') else { continue }
+        if name.len() < i + 16 { continue }
+        let at = Sys.parse_stamp(name[i + 1..i + 16])
+        if at < 0 { continue }
+        let key = std.hash.xxh64(name[i + 16..], std.hash.xxh64(name[..i], 0))
+        let age = now - at
+        let step: i64 = if age < 3600 { 30 } else if age < 86400 { 3600 } else { 86400 }
+        let close = if kept.lookup(key) is .Some(last) { at - last < step } else { false }
+        if age > 30 * 86400 || close { let _ = Sys.unlink(CWD, full) } else { kept.insert(key, at) }
+    }
+}
+
+/// Начинает заново с новой настройкой; негодная не меняет ничего.
+fn Sync.reload(mut s: Sync) needs { Sys } {
+    match try draft_config(s.dirs.file, s.conf.us.name, s.dirs) {
+        .Ok(new) => {
+            if new.hash != s.conf.hash {
+                s.disconnect(E_CONFIG, true)
+                s.log.save()
+                Sys.restart()
+                die("restart failed")
+            }
+            s.config_err = ""
+        }
+        .Err(e) => {
+            if e.text != s.config_err { say("previous config stays in force: ${e.text}") }
+            s.config_err = e.text.clone()
+        }
+    }
+}
+
+fn Sync.on_socket(mut s: Sync, revents: i16) needs { Sys } fails { Err } {
+    if s.peer.connected {
+        if revents & ~POLLOUT != 0 { s.receive_all()? }
+    } else {
+        must(Sys.sock_error(s.peer.fd))?
+        s.greet()
+    }
+}
+
+fn Sync.accept_peer(mut s: Sync, listener: i32) needs { Sys } {
+    while true {
+        let ip: u32 = 0
+        let f = Sys.accept(listener, mut ip).to_i32()
+        if f < 0 { return }
+        // Встречные вызовы: обе стороны должны оставить один и тот же, звонок старшего по имени.
+        let crossed = s.me == 1 && s.peer.connected && !s.greeted && !s.peer.incoming
+        if ip != s.conf.peer.ip || crossed {
+            Sys.close(f)
+            continue
+        }
+        // Старое соединение могло остаться от уснувшего ноутбука.
+        s.disconnect(E_CLOSED, true)
+        Sys.tune(f)
+        s.peer.fd = f
+        s.peer.incoming = true
+        s.greet()
+    }
+}
+
+/// Следит за каталогом файла настройки; отдельно, потому что он может быть и синхронизируемым.
+fn watch_config(file: str) -> i32 needs { Sys } {
+    let ino = Sys.inotify().to_i32()
+    let path = real(file)
+    let dir = if std.bytes.rfind_byte(path, '/') is .Some(i) { path[..i + 1].to_vec() } else { b".".to_vec() }
+    let _ = Sys.watch(ino, dir, IN_CLOSE_WRITE | IN_MOVED_TO)
+    ino
+}
+
+/// Возвращает системе память, занятую под работу, которой сейчас нет.
+fn Sync.rest(mut s: Sync) needs { Sys } {
+    if s.in_len == 0 { s.inb = [] }
+    if s.outb.len() == 0 { s.outb = [] }
+    if s.serves.len() == 0 { s.serves = [] }
+    if s.serve_hashes.len() == 0 { s.serve_hashes = [] }
+    if s.changed.len() == 0 { s.changed = [] }
+    if s.dirty.len() == 0 { s.dirty = [] }
+    if s.quick.len() == 0 { s.quick = [] }
+    if s.subs.len() == 0 { s.subs = [] }
+    if s.needs.len() == 0 { s.needs = [] }
+    if s.dels.len() == 0 { s.dels = [] }
+    if s.log.buf.len() == 0 { s.log.buf = [] }
+    Sys.trim()
+}
+
+fn Sync.run(mut s: Sync, ctl: i32) needs { Sys } {
+    let listener: i32 = -1
+    let config_ino = watch_config(s.dirs.file)
+    let sum: u64 = 0
+    for f in s.conf.folders { sum = s.conf.rules.sum(f.rules, std.hash.xxh64(f.name, sum)) }
+    s.log.set_rules_hash(sum)
+    s.scan_all()
+    Sys.trim()
+    let now = Sys.mono()
+    let tick = now + TICK
+    let next_scan = now + RESCAN
+    let cleanup = now
+    let dial = now
+    let next_events = now
+    let pace: i64 = 0
+    let next_bind = now
+    let config_due = now
+    // Разные сроки, чтобы встречные вызовы не сталкивались раз за разом.
+    let first_redial: i64 = if s.me == 1 { 1000 } else { 2000 }
+    let redial = first_redial
+    while true {
+        now = Sys.mono()
+        // Адрес может появиться позже программы: сеть при включении поднимается не сразу.
+        if listener < 0 && now >= next_bind {
+            next_bind = now + RECONNECT
+            listener = std.num.max(Sys.listen(s.conf.us.ip, s.conf.us.port), -1).to_i32()
+        }
+        if now >= tick {
+            tick = now + TICK
+            for f in mut s.conf.folders {
+                if f.stopped { s.rescan = true }
+                f.stopped = false
+            }
+            s.retry_failed()
+            s.rest()
+        }
+        if now >= next_scan || s.rescan {
+            next_scan = now + RESCAN
+            s.scan_all()
+        }
+        if now >= cleanup {
+            cleanup = now + CLEANUP
+            clean_versions(s.dirs.versions)
+        }
+        if config_due >= 0 && now >= config_due {
+            config_due = -1
+            s.reload()
+        }
+        if s.quick.len() > 0 { s.flush_quick() }
+        if s.first_event >= 0 && now >= s.settled_at() {
+            s.flush_dirty()
+            s.retry_failed()
+        }
+        if s.peer.fd < 0 && now >= dial {
+            dial = now + RECONNECT
+            s.peer.fd = std.num.max(Sys.connect(s.conf.peer.ip, s.conf.peer.port), -1).to_i32()
+        }
+        if s.greeted {
+            s.pull()
+            s.feed()
+        }
+        if s.peer.connected && s.queued() > 0 {
+            s.send_all() catch { Err { code } => s.disconnect(code, true) }
+        }
+
+        let due = std.num.min(std.num.min(tick, next_scan), cleanup)
+        if s.first_event >= 0 { due = std.num.min(due, s.settled_at()) }
+        if s.peer.fd < 0 { due = std.num.min(due, dial) }
+        if listener < 0 { due = std.num.min(due, next_bind) }
+        if config_due >= 0 { due = std.num.min(due, config_due) }
+        let calm = now >= next_events
+        if !calm { due = std.num.min(due, next_events) }
+        // Буфер ушёл весь, а слать ещё есть что: сокет об этом не разбудит.
+        let more = s.serve_head < s.serves.len() || s.unsent()
+        if s.rescan || s.greeted && s.queued() == 0 && more { due = now }
+        let want = if !s.peer.connected { POLLOUT } else if s.queued() > 0 { POLLIN | POLLOUT } else { POLLIN }
+        let fds: [PollFd; 5] = [
+            .{ fd: if calm { s.ino } else { -1 }, events: POLLIN },
+            .{ fd: ctl, events: POLLIN },
+            .{ fd: listener, events: POLLIN },
+            .{ fd: s.peer.fd, events: want },
+            .{ fd: config_ino, events: POLLIN },
+        ]
+        let _ = Sys.poll(mut fds, std.num.max(due - Sys.mono(), 0))
+
+        if fds[0].revents != 0 {
+            s.read_events()
+            let t = Sys.mono()
+            pace = if t > next_events + EVENTS_EVERY { 0 } else { std.num.min(pace * 2 + 1, EVENTS_EVERY) }
+            next_events = t + pace
+        }
+        if fds[4].revents != 0 {
+            while Sys.read(config_ino, mut s.scratch) > 0 {}
+            config_due = Sys.mono() + SETTLE
+        }
+        if fds[1].revents != 0 {
+            let client = Sys.accept_unix(ctl).to_i32()
+            if client >= 0 { s.control(client) }
+        }
+        if fds[3].revents != 0 {
+            s.on_socket(fds[3].revents) catch {
+                Err { code } => {
+                    if s.greeted || s.peer.incoming { redial = first_redial }
+                    dial = Sys.mono() + redial
+                    redial = std.num.min(redial * 2, RECONNECT)
+                    s.disconnect(code, true)
+                }
+            }
+        }
+        if fds[2].revents != 0 { s.accept_peer(listener) }
+    }
+}
+
+fn Sync.settled_at(s: Sync) -> i64 { std.num.min(s.last_event + SETTLE, s.first_event + SETTLE_MAX) }
+
+fn make_all(dir: str) needs { Sys } {
+    make_dirs(dir)
+    let _ = Sys.mkdir(CWD, dir)
+    if !is_dir(dir) { die("$dir: cannot create") }
+}
+
+fn ask_daemon(sock: str, line: [u8]) needs { Sys } {
+    let f = Sys.unix(sock, false).to_i32()
+    if f < 0 { die("daemon does not respond") }
+    let _ = Sys.write(f, line)
+    let buf = Vec.zeroed_u8(64 << 10)
+    while true {
+        let n = Sys.read(f, mut buf)
+        if n <= 0 { break }
+        let _ = Sys.write(1, buf[..n.to_u64()])
+    }
+}
+
+fn run_check(name: [u8], dirs: Dirs) needs { Sys } fails { Bad } {
+    let old = current_config(name, dirs)?.unwrap_or(.{})
+    let new = draft_config(dirs.file, name, dirs)?
+    check(move old, move new)
+}
+
+/// Действующая настройка: о негодном файле скажет `status`, из-за опечатки синхронизация не встаёт.
+fn starting_config(name: [u8], dirs: Dirs) -> Config needs { Sys } fails { Bad } {
+    load_config(name, dirs) catch {
+        Bad { text: why } => {
+            let old = try current_config(name, dirs)
+            if move old is .Ok(.Some(c)) { c } else { fail Bad { text: why } }
+        }
+    }
+}
+
+fn serve(name: [u8], move dirs: Dirs, sock: str) needs { Sys } fails { Bad } {
+    make_all(dirs.state)
+    make_all(dirs.versions)
+    if Sys.lock("${dirs.state}/lock") < 0 { fail Bad { text: "already running" } }
+    let conf = starting_config(name, dirs)?
+    let ctl = Sys.unix(sock, true).to_i32()
+    if ctl < 0 { fail Bad { text: "cannot create the control socket" } }
+    let me: u64 = if std.bytes.cmp(conf.us.name, conf.peer.name) is .Greater { 1 } else { 0 }
+    let s = Sync {
+        conf, me
+        log: .{ path: "${dirs.state}/journal" }
+        dirs
+        ino: Sys.inotify().to_i32()
+        dents: Vec.zeroed_u8(64 << 10)
+        events: Vec.zeroed_u8(64 << 10)
+        link: Vec.zeroed_u8(4096)
+        scratch: Vec.zeroed_u8(BLOCK)
+        gone: .new()
+    }
+    // Не раньше: первая же большая память заставляет среду Blood поставить порог по-своему.
+    Sys.heap()
+    for _ in s.conf.folders { s.ix.add_root() }
+    s.log.open(mut s.ix, s.conf.folders)
+    s.run(ctl)
+}
+
+fn start(args: Vec<str>, home: str) -> u8 needs { Sys } {
+    let dirs = Dirs { home: home.clone(), state: "$home/.local/state/mini-sync", versions: "$home/.local/share/mini-sync/versions", file: "$home/.config/mini-sync/config" }
+    let name: Vec<u8> = []
+    let _ = try read_file("/proc/sys/kernel/hostname", mut name)
+    name.truncate(name[..std.bytes.find_byte(name, 0, name.len(), '.')].trim_ascii().len())
+    let at: u64 = 0
+    while args.len() > at + 2 && (args[at] == "-c" || args[at] == "-n") {
+        if args[at] == "-c" { dirs.file = args[at + 1].clone() } else { name = std.bytes.of_str(args[at + 1]) }
+        at += 2
+    }
+    let count = args.len() - at
+    let cmd = if count > 0 { args[at].clone() } else { "" }
+    let sock = "${dirs.state}/sock"
+    if count == 1 && cmd == "check" {
+        run_check(name, dirs) catch { Bad { text: why } => die(why) }
+    } else if count == 1 && (cmd == "status" || cmd == "rescan") {
+        ask_daemon(sock, "$cmd\n")
+    } else if count == 2 && cmd == "list" {
+        // Оболочка раскрывает `~/` сама.
+        let folder = trim_slashes(args[at + 1]).to_vec()
+        let inner = below(home, folder).to_vec()
+        let line = b"list ".to_vec()
+        if folder == std.bytes.of_str(home) || inner.len() > 0 { line.push_bytes(inner) } else { line.push_bytes(folder) }
+        line.push('\n')
+        ask_daemon(sock, line)
+    } else if count == 1 && cmd == "run" {
+        serve(name, move dirs, sock) catch { Bad { text: why } => die(why) }
+    } else {
+        say("mini-sync [-c FILE] [-n HOSTNAME] run | check | status | list FOLDER | rescan")
+        return 2
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    let home = std.os.env("HOME") ?? "/"
+    provide { Sys } { start(args, home) }
+}

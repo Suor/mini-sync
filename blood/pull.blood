@@ -1,0 +1,658 @@
+/// Приём: что взять у пира и как поставить на место, не потеряв здешнее.
+namespace ms
+
+const BLOCK: u64 = 128 << 10
+/// Файлов в одной пачке записи; каждый держит дескриптор, а их обычно не больше 1024.
+const BATCH: u64 = 512
+/// С какого размера пачки один syncfs выгоднее отдельных fsync: на btrfs они не складываются.
+const SYNCFS_FROM: u64 = 32
+
+@derive(Copy, Eq)
+enum St {
+    Idle
+    Asked
+    Ready
+    Failed
+    Done
+    /// Запись сорвалась, но ответ ещё идёт: повторный запрос смешался бы с его хвостом.
+    Broken
+}
+
+@derive(Copy)
+struct Need {
+    id: u32
+    dead: bool
+    m: Meta
+    ver: [u32; 2]
+    /// Место и длина в targets.
+    target: u32
+    target_len: u32
+    st: St = .Idle
+    err: i64 = 0
+    /// Откуда взять совпавшие блоки: старая копия или файл, который пир переименовал.
+    src: u32 = NIL
+    /// С которой сняты хеши: только такая копия совпадёт с ответом.
+    src_m: Meta = .{}
+    /// Блоки берутся из partial.
+    resume: bool = false
+}
+
+@derive(Copy)
+struct Temp { need: u64, fd: i32 }
+
+/// Файл, недокачанный до обрыва.
+struct Partial { id: u32, fd: i32, name: str }
+
+@derive(Copy)
+enum Plan { Skip, Adopt, Take, Conflict }
+
+fn Sync.target(s: Sync, d: Need) -> [u8] { s.targets[d.target.to_u64()..(d.target + d.target_len).to_u64()] }
+
+/// Обе стороны обязаны выбрать одного победителя.
+fn newer(a: Meta, av: [u32; 2], b: Meta, bv: [u32; 2]) -> bool {
+    if (a.kind == DIR) != (b.kind == DIR) { return a.kind == DIR }
+    if a.mtime != b.mtime { return a.mtime > b.mtime }
+    if a.size != b.size { return a.size > b.size }
+    if av[0] != bv[0] { return av[0] > bv[0] }
+    av[1] > bv[1]
+}
+
+fn Index.plan(ix: Index, id: u32, dead: bool, m: Meta, r: [u32; 2], target: [u8]) -> Plan {
+    let e = ix.at(id)
+    let l = e.ver
+    if e.state == HIDDEN || r[0] <= l[0] && r[1] <= l[1] { return .Skip }
+    if e.state == ABSENT { return .Take }
+    let mine = ix.meta_of(id)
+    mine.ino = m.ino
+    if e.state == DEAD && dead { return .Adopt }
+    // Целые секунды во mtime ставят распаковщики: у разных файлов он может совпасть, такие сверит запрос.
+    if e.state == LIVE && !dead && mine == m && ix.target_of(id) == target && (m.kind != FILE || m.mtime % SECOND != 0) {
+        return .Adopt
+    }
+    if l[0] <= r[0] && l[1] <= r[1] || e.state == DEAD { return .Take }
+    if !dead && newer(m, r, mine, l) { .Conflict } else { .Skip }
+}
+
+fn Sync.plan_need(s: Sync, n: u64) -> Plan {
+    let d = s.needs[n]
+    s.ix.plan(d.id, d.dead, d.m, d.ver, s.target(d))
+}
+
+/// Версия, в которой есть всё от обеих.
+fn joined(a: [u32; 2], b: [u32; 2]) -> [u32; 2] { [std.num.max(a[0], b[0]), std.num.max(a[1], b[1])] }
+
+fn Sync.settle_version(mut s: Sync, id: u32, ver: [u32; 2]) {
+    let i = id.to_u64()
+    s.ix.ents[i].ver = joined(s.ix.ents[i].ver, ver)
+    if s.ix.ents[i].ver == ver {
+        s.ix.ents[i].seq = 0
+        s.log_entry(id)
+    } else {
+        s.announce(id)
+    }
+}
+
+fn fits(path: [u8]) -> bool {
+    if path.len() == 0 || path.len() >= 4096 || has(path, 0) { return false }
+    let at: u64 = 0
+    while next_part(path, mut at, '/') is .Some(name) {
+        if name.len() == 0 || name.len() > 255 || name == b"." || name == b".." || is_temp(name) { return false }
+    }
+    true
+}
+
+fn Sync.receive(mut s: Sync, rec: Rec, root: u32) {
+    let rules = s.conf.folders[root.to_u64()].rules
+    if !fits(rec.path) || s.conf.rules.gate(rules, rec.path, rec.m.kind == DIR) is .Shut { return }
+    let dead = rec.state == DEAD
+    let id = s.ix.intern_path(root, rec.path)
+    let e = s.ix.ents[id.to_u64()]
+    if dead && e.state == ABSENT {
+        // Удалён раньше, чем дошёл: ждать больше нечего.
+        if e.need > 0 { s.finish(e.need.to_u64() - 1) }
+        return
+    }
+    match s.ix.plan(id, dead, rec.m, rec.ver, rec.target) {
+        .Skip => return,
+        .Adopt => {
+            s.settle_version(id, rec.ver)
+            return
+        }
+        .Take | .Conflict => {}
+    }
+    if dead && e.kind == FILE && e.size > 0 { s.gone.insert((e.size, e.mtime), id) }
+    let need = Need { id, dead, m: rec.m, ver: rec.ver, target: s.targets.len().to_u32(), target_len: rec.target.len().to_u32() }
+    s.targets.push_bytes(rec.target)
+    if e.need > 0 {
+        let at = e.need.to_u64() - 1
+        if s.needs[at].st is .Idle | .Failed {
+            s.needs[at] = need
+            s.next_need = std.num.min(s.next_need, at)
+            return
+        }
+        s.needs[at].st = .Done
+        s.open_needs -= 1
+    }
+    s.needs.push(need)
+    s.open_needs += 1
+    s.ix.ents[id.to_u64()].need = s.needs.len().to_u32()
+}
+
+fn Sync.finish(mut s: Sync, n: u64) {
+    s.needs[n].st = .Done
+    s.open_needs -= 1
+    s.ix.ents[s.needs[n].id.to_u64()].need = 0
+}
+
+fn Sync.failed(mut s: Sync, n: u64, code: i64) {
+    s.needs[n].st = .Failed
+    s.needs[n].err = code
+}
+
+fn Sync.retry_failed(mut s: Sync) {
+    for n in 0..s.needs.len() {
+        if s.needs[n].st is .Failed {
+            s.needs[n].st = .Idle
+            s.next_need = std.num.min(s.next_need, n)
+        }
+    }
+}
+
+fn Sync.unlink_near(mut s: Sync, id: u32, name: str) needs { Sys } {
+    let dir = s.parent_dir(id, false) catch { Err { .. } => return }
+    let _ = Sys.unlink(dir, name)
+}
+
+fn Sync.drop_partial(mut s: Sync) needs { Sys } {
+    let .Some(p) = std.mem.take(mut s.partial) else { return }
+    Sys.close(p.fd)
+    s.unlink_near(p.id, p.name)
+}
+
+fn Sync.reset_needs(mut s: Sync, keep: bool) needs { Sys } {
+    if keep { s.commit() }
+    if keep && s.temp is .Some(t) && s.needs[t.need].st is .Asked && s.needs[t.need].m.size > BLOCK {
+        s.drop_partial()
+        s.partial = .Some(Partial { id: s.needs[t.need].id, fd: t.fd, name: s.temp_name(t.need) })
+        s.temp = .None
+    }
+    let ready = std.mem.take(mut s.ready)
+    for t in ready { s.discard(t) }
+    s.drop_temp()
+    for d in s.needs { s.ix.ents[d.id.to_u64()].need = 0 }
+    s.clear_needs()
+    s.dels.clear()
+    s.asked = 0
+    s.asked_bytes = 0
+    s.ready_bytes = 0
+    s.drop_dir()
+}
+
+fn Sync.clear_needs(mut s: Sync) needs { Sys } {
+    let big = s.needs.len() > 1000
+    s.open_needs = 0
+    s.next_need = 0
+    if big {
+        s.needs = []
+        s.targets = []
+        s.gone = .new()
+        Sys.trim()
+    } else {
+        s.needs.clear()
+        s.targets.clear()
+        s.gone.clear()
+    }
+}
+
+fn Sync.landed(mut s: Sync, n: u64) {
+    let d = s.needs[n]
+    s.ix.set(d.id, if d.dead { DEAD } else { LIVE }, d.m, s.targets[d.target.to_u64()..(d.target + d.target_len).to_u64()])
+    s.settle_version(d.id, d.ver)
+    s.finish(n)
+}
+
+fn Sync.temp_name(s: Sync, n: u64) -> str { ".mini-sync.$n.${s.needs[n].id}" }
+
+fn Sync.discard(mut s: Sync, t: Temp) needs { Sys } {
+    Sys.close(t.fd)
+    s.unlink_near(s.needs[t.need].id, s.temp_name(t.need))
+}
+
+fn Sync.drop_temp(mut s: Sync) needs { Sys } {
+    if s.temp is .Some(t) { s.discard(t) }
+    s.temp = .None
+}
+
+/// Неудача, если name не тот, что в индексе: тогда это несканированная правка, терять её нельзя.
+fn Sync.untouched(mut s: Sync, id: u32, dir: i32, name: [u8]) needs { Sys } fails { Err } {
+    let m: Meta = .{}
+    let same = Sys.stat(dir, name, mut m) == 0 && m == s.ix.meta_of(id)
+    if same && m.kind == LINK {
+        let n = std.num.max(Sys.readlink(dir, name, mut s.link), 0).to_u64()
+        same = s.link[..n] == s.ix.target_of(id)
+    }
+    if same { return }
+    s.mark_dirty(id)
+    fail Err { code: E_CHANGED }
+}
+
+/// a/b.txt → a/b<mid>.txt
+fn tagged(name: [u8], mid: [u8]) -> Vec<u8> {
+    let base = if std.bytes.rfind_byte(name, '/') is .Some(i) { i + 1 } else { 0 }
+    let at = if std.bytes.rfind_byte(name[base..], '.') is .Some(i) { base + i } else { name.len() }
+    let out = name[..at].to_vec()
+    out.push_bytes(mid)
+    out.push_bytes(name[at..])
+    out
+}
+
+fn Sync.archive(s: Sync, id: u32, dir: i32, tmp: str, now: str) needs { Sys } fails { Err } {
+    let to: Vec<u8> = []
+    to.push_str("${s.dirs.versions}/")
+    to.push_bytes(s.root(id).name)
+    to.push('/')
+    to.push_bytes(tagged(s.ix.path_of(id), "~$now"))
+    let r = Sys.rename(dir, tmp, CWD, to, 0)
+    if r == ENOENT {
+        make_dirs(to)
+        r = Sys.rename(dir, tmp, CWD, to, 0)
+    }
+    must(r)?
+}
+
+/// Старая версия из tmp уходит в копию-конфликт или в архив версий.
+fn Sync.retire(s: Sync, id: u32, dir: i32, tmp: str, conflict: bool) needs { Sys } fails { Err } {
+    if s.ix.at(id).kind == LINK && !conflict { return must(Sys.unlink(dir, tmp))? }
+    let name = s.ix.name_of(id)
+    let stamp: [u8; 15] = [0; 15]
+    Sys.stamp(Sys.now_secs(), mut stamp)
+    let now = text(stamp)
+    if (!conflict || has_text(name, b".sync-conflict-")) && (try s.archive(id, dir, tmp, now)).is_ok() { return }
+    let copy = tagged(name, ".sync-conflict-$now-${text(s.conf.us.name)}")
+    must(Sys.rename(dir, tmp, dir, copy, NOREPLACE))?
+}
+
+/// Убирает наш файл с места, проверив уже снятый.
+fn Sync.take_out(mut s: Sync, n: u64, dir: i32, conflict: bool) needs { Sys } fails { Err } {
+    let id = s.needs[n].id
+    let tmp = s.temp_name(n)
+    let r = Sys.rename(dir, s.ix.name_of(id), dir, tmp, NOREPLACE)
+    if r == ENOENT { return }
+    must(r)?
+    s.swap_out(id, dir, tmp, conflict) catch {
+        Err { code } => {
+            let _ = Sys.rename(dir, tmp, dir, s.ix.name_of(id), NOREPLACE)
+            fail Err { code }
+        }
+    }
+}
+
+fn Sync.swap_out(mut s: Sync, id: u32, dir: i32, tmp: str, conflict: bool) needs { Sys } fails { Err } {
+    s.untouched(id, dir, tmp)?
+    s.retire(id, dir, tmp, conflict)?
+}
+
+/// Ставит готовый временный файл на место, если за это время ничего не поменялось.
+fn Sync.place(mut s: Sync, n: u64) needs { Sys } fails { Err } {
+    let id = s.needs[n].id
+    let dir = s.parent_dir(id, false)?
+    let tmp = s.temp_name(n)
+    let plan = s.plan_need(n)
+    if plan is .Skip {
+        s.finish(n)
+        return must(Sys.unlink(dir, tmp))?
+    }
+    let (live, was_dir) = (s.ix.at(id).state == LIVE, s.ix.at(id).kind == DIR)
+    if live && !was_dir {
+        let r = Sys.rename(dir, tmp, dir, s.ix.name_of(id), EXCHANGE)
+        if r < 0 { s.mark_dirty(id) }
+        must(r)?
+        s.swap_out(id, dir, tmp, plan is .Conflict) catch {
+            Err { code } => {
+                // В tmp теперь здешний файл, а после ошибки tmp удаляют.
+                let _ = Sys.rename(dir, tmp, dir, s.ix.name_of(id), EXCHANGE)
+                fail Err { code }
+            }
+        }
+        s.landed(n)
+        return
+    }
+    if live {
+        let r = Sys.rmdir(dir, s.ix.name_of(id))
+        if r != ENOENT { must(r)? }
+    }
+    let r = Sys.rename(dir, tmp, dir, s.ix.name_of(id), NOREPLACE)
+    if r < 0 { s.mark_dirty(s.ix.at(id).parent) }
+    must(r)?
+    s.landed(n)
+}
+
+fn Sync.place_or_drop(mut s: Sync, n: u64) needs { Sys } fails { Err } {
+    s.place(n) catch {
+        Err { code } => {
+            s.unlink_near(s.needs[n].id, s.temp_name(n))
+            fail Err { code }
+        }
+    }
+}
+
+fn Sync.put_dir(mut s: Sync, n: u64, conflict: bool) needs { Sys } fails { Err } {
+    let id = s.needs[n].id
+    let dir = s.parent_dir(id, true)?
+    if s.ix.at(id).state == LIVE && s.ix.at(id).kind != DIR { s.take_out(n, dir, conflict)? }
+    let r = Sys.mkdir(dir, s.ix.name_of(id))
+    let m: Meta = .{}
+    if r < 0 && !(r == EEXIST && Sys.stat(dir, s.ix.name_of(id), mut m) == 0 && m.kind == DIR) {
+        s.mark_dirty(s.ix.at(id).parent)
+        fail Err { code: r }
+    }
+    must(Sys.chmod(dir, s.ix.name_of(id), s.needs[n].m.mode))?
+    s.landed(n)
+}
+
+fn Sync.put_link(mut s: Sync, n: u64) needs { Sys } fails { Err } {
+    let dir = s.parent_dir(s.needs[n].id, true)?
+    must(Sys.symlink(s.target(s.needs[n]), dir, s.temp_name(n)))?
+    s.place_or_drop(n)?
+}
+
+/// Содержимое уже то же, меняются только mtime и права.
+fn Sync.restamp(mut s: Sync, n: u64) needs { Sys } fails { Err } {
+    let id = s.needs[n].id
+    let dir = s.parent_dir(id, false)?
+    let name = s.ix.name_of(id).to_vec()
+    s.untouched(id, dir, name)?
+    must(Sys.chmod(dir, name, s.needs[n].m.mode))?
+    must(Sys.utime(dir, name, s.needs[n].m.mtime))?
+    s.needs[n].m.ino = s.ix.at(id).ino
+    s.landed(n)
+}
+
+fn Sync.start(mut s: Sync, n: u64) needs { Sys } fails { Err } {
+    let d = s.needs[n]
+    if s.root(d.id).stopped { fail Err { code: E_STOPPED } }
+    let plan = s.plan_need(n)
+    if plan is .Skip { return s.finish(n) }
+    if d.m.kind == DIR { return s.put_dir(n, plan is .Conflict)? }
+    if d.m.kind == LINK { return s.put_link(n)? }
+    let e = s.ix.at(d.id)
+    let stamped = e.state == LIVE && e.kind == FILE && e.size == d.m.size && e.mtime == d.m.mtime
+    if stamped && d.m.mtime % SECOND != 0 && d.m.mode & SWAPPED == 0 { return s.restamp(n)? }
+    s.ask(n)
+}
+
+/// Открывает файл, если он всё ещё тот, что в индексе.
+fn Sync.open_same(mut s: Sync, id: u32) -> i32 needs { Sys } fails { Err } {
+    let dir = s.parent_dir(id, false)?
+    let f = fd(Sys.open_file(dir, s.ix.name_of(id)))?
+    let m: Meta = .{}
+    if s.ix.at(id).state == LIVE && Sys.fstat(f, mut m) == 0 && m == s.ix.meta_of(id) { return f }
+    Sys.close(f)
+    s.mark_dirty(id)
+    fail Err { code: E_CHANGED }
+}
+
+fn Sync.hash_file(mut s: Sync, id: u32, mut out: Vec<u64>) -> bool needs { Sys } {
+    let f = s.open_same(id) catch { Err { .. } => return false }
+    defer Sys.close(f)
+    s.hash_blocks(f, s.ix.at(id).size, mut out)
+}
+
+fn Sync.hash_blocks(mut s: Sync, f: i32, size: u64, mut out: Vec<u64>) -> bool needs { Sys } {
+    let off: u64 = 0
+    while off < size {
+        let n = Sys.pread(f, mut s.scratch, off.to_i64())
+        if n < 0 { return false }
+        out.push(std.hash.xxh64(s.scratch[..n.to_u64()], 0))
+        off += BLOCK
+    }
+    true
+}
+
+// Размер назвал пир: лживый не должен уронить программу.
+@overflow(wrap)
+fn Sync.ask(mut s: Sync, n: u64) needs { Sys } {
+    let d = s.needs[n]
+    let live = s.ix.at(d.id).state == LIVE && s.ix.at(d.id).kind == FILE
+    let src = if live { d.id } else { s.gone.lookup((d.m.size, d.m.mtime)) ?? NIL }
+    let hashes: Vec<u64> = []
+    d.src = NIL
+    let half: Option<i32> = if s.partial is .Some(p) && p.id == d.id { .Some(p.fd) } else { .None }
+    d.resume = if half is .Some(f) { s.hash_blocks(f, d.m.size, mut hashes) } else { false }
+    if !d.resume && src != NIL {
+        let size = s.ix.at(src).size
+        if (size == d.m.size || std.num.min(size, d.m.size) > BLOCK) && s.hash_file(src, mut hashes) {
+            d.src = src
+            d.src_m = s.ix.meta_of(src)
+        }
+    }
+    let at = s.frame(REQUEST)
+    s.outb.push_u32_le(n.to_u32())
+    s.outb.push_u16_le(s.ix.root_of(d.id).to_u16())
+    put_ver(mut s.outb, d.ver)
+    put_text(mut s.outb, s.ix.path_of(d.id))
+    if d.resume || d.src != NIL { for h in hashes { s.outb.push_u64_le(h) } }
+    s.end_frame(at)
+    d.st = .Asked
+    s.needs[n] = d
+    s.asked += 1
+    s.asked_bytes += d.m.size
+}
+
+fn Sync.fill_temp(mut s: Sync, f: i32, d: Need) needs { Sys } fails { Err } {
+    let old = s.open_same(d.src)?
+    defer Sys.close(old)
+    must(Sys.copy(old, f, std.num.min(d.src_m.size, d.m.size).to_i64()))?
+    let m: Meta = .{}
+    if Sys.fstat(old, mut m) < 0 || m != d.src_m {
+        s.mark_dirty(d.src)
+        fail Err { code: E_CHANGED }
+    }
+    must(Sys.truncate(f, d.m.size.to_i64()))?
+}
+
+fn Sync.make_temp(mut s: Sync, n: u64) -> i32 needs { Sys } fails { Err } {
+    let d = s.needs[n]
+    let dir = s.parent_dir(d.id, true)?
+    if d.resume {
+        s.needs[n].resume = false
+        let .Some(p) = std.mem.take(mut s.partial) else { fail Err { code: E_CHANGED } }
+        s.temp = .Some(Temp { need: n, fd: p.fd })
+        must(Sys.rename(dir, p.name, dir, s.temp_name(n), 0))?
+        must(Sys.truncate(p.fd, d.m.size.to_i64()))?
+        return p.fd
+    }
+    let f = fd(Sys.create(dir, s.temp_name(n), d.m.mode))?
+    s.temp = .Some(Temp { need: n, fd: f })
+    // Без старой копии содержимое придёт целиком.
+    if d.src == NIL { return f }
+    s.fill_temp(f, d) catch {
+        Err { code } => {
+            s.drop_temp()
+            fail Err { code }
+        }
+    }
+    f
+}
+
+fn Sync.on_data(mut s: Sync, n: u64, off: i64, bytes: [u8]) needs { Sys } fails { Err } {
+    if !(s.needs[n].st is .Asked) { return }
+    let f = if s.temp is .Some(t) { t.fd } else { s.make_temp(n)? }
+    must(Sys.pwrite(f, bytes, off))?
+}
+
+// Ответ, которого не просили, не должен уронить программу.
+@overflow(wrap)
+fn Sync.on_end(mut s: Sync, n: u64, good: bool) needs { Sys } fails { Err } {
+    let d = s.needs[n]
+    s.asked -= 1
+    s.asked_bytes -= d.m.size
+    if !(d.st is .Asked) || !good {
+        s.drop_temp()
+        if d.st is .Asked { fail Err { code: E_PEER } }
+        if d.st is .Broken { s.needs[n].st = .Failed }
+        return
+    }
+    if s.temp is .None {
+        if d.src == d.id && s.ix.meta_of(d.id) == d.src_m && d.src_m.size == d.m.size { return s.restamp(n)? }
+        let _ = s.make_temp(n)?
+    }
+    s.arrived(n)?
+}
+
+fn Sync.arrived(mut s: Sync, n: u64) needs { Sys } fails { Err } {
+    let .Some(t) = s.temp else { return }
+    let m: Meta = .{}
+    must(Sys.fstat(t.fd, mut m))?
+    // Содержимое пришло не всё.
+    if m.size != s.needs[n].m.size { fail Err { code: E_PEER } }
+    must(Sys.set_meta(t.fd, m.mode, s.needs[n].m.mode, s.needs[n].m.mtime))?
+    s.needs[n].m.ino = m.ino
+    // Большому запись начинаем сразу, пока идут остальные.
+    if s.needs[n].m.size > BLOCK { Sys.start_write(t.fd) }
+    s.needs[n].st = .Ready
+    s.ready_bytes += s.needs[n].m.size
+    s.ready.push(t)
+    s.temp = .None
+}
+
+fn Sync.holds(mut s: Sync, id: u32, bytes: [u8]) -> bool needs { Sys } {
+    let f = s.open_same(id) catch { Err { .. } => return false }
+    defer Sys.close(f)
+    let n = Sys.pread(f, mut s.scratch, 0)
+    n == bytes.len().to_i64() && s.scratch[..bytes.len()] == bytes
+}
+
+/// Содержимое, пришедшее без запроса. Что не подошло, запросит pull.
+fn Sync.on_content(mut s: Sync, id: u32, ver: [u32; 2], bytes: [u8]) needs { Sys } {
+    let e = s.ix.ents[id.to_u64()]
+    if e.need == 0 { return }
+    let n = e.need.to_u64() - 1
+    let d = s.needs[n]
+    if !(d.st is .Idle) || d.dead || d.ver != ver || d.m.kind != FILE || d.m.size != bytes.len() || bytes.len() > BLOCK { return }
+    if s.ready.len() >= BATCH || s.root(id).stopped { return }
+    if e.state == LIVE && e.kind == FILE && e.size == bytes.len() {
+        if e.mtime == d.m.mtime && d.m.mode & SWAPPED == 0 { return }
+        if s.holds(id, bytes) {
+            let _ = try s.restamp(n)
+            return
+        }
+    }
+    // Большой файл мог ещё не кончиться.
+    let other = std.mem.take(mut s.temp)
+    if (try s.take_content(n, bytes)).is_ok() { s.pushed_in = true }
+    s.drop_temp()
+    s.temp = other
+}
+
+fn Sync.take_content(mut s: Sync, n: u64, bytes: [u8]) needs { Sys } fails { Err } {
+    s.needs[n].src = NIL
+    let f = s.make_temp(n)?
+    must(Sys.pwrite(f, bytes, 0))?
+    s.arrived(n)?
+}
+
+/// Содержимое id обещано запросу, который ещё ждёт ответа.
+fn Sync.used(s: Sync, id: u32, first: u64) -> bool {
+    for i in first..s.next_need { if s.needs[i].st is .Asked && s.needs[i].src == id { return true } }
+    false
+}
+
+/// Ставит принятое на место; внутри git — только то, перед чем уже ничего не ждут.
+fn Sync.commit(mut s: Sync) needs { Sys } {
+    if s.ready.len() == 0 { return }
+    s.pushed_in = false
+    let first: u64 = 0
+    while first < s.needs.len() && (s.needs[first].dead || s.needs[first].st is .Ready | .Failed | .Done) { first += 1 }
+    let now: Vec<Temp> = []
+    let ready = std.mem.take(mut s.ready)
+    s.ready_bytes = 0
+    for t in ready {
+        let id = s.needs[t.need].id
+        if !s.used(id, first) && (t.need < first || !s.ix.in_git(id)) {
+            now.push(t)
+        } else {
+            s.ready.push(t)
+            s.ready_bytes += s.needs[t.need].m.size
+        }
+    }
+    // Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
+    let whole = now.len() >= SYNCFS_FROM && Sys.syncfs(now[0].fd) == 0
+    let synced: Vec<i64> = []
+    // Иначе fsync ждал бы каждый файл отдельно.
+    if !whole && now.len() > 1 { for t in now { Sys.start_write(t.fd) } }
+    for t in now { synced.push(if whole { 0 } else { Sys.fsync(t.fd) }) }
+    for i in 0..now.len() {
+        let t = now[i]
+        if !(s.needs[t.need].st is .Ready) {
+            s.discard(t)
+        } else if synced[i] < 0 {
+            s.discard(t)
+            s.failed(t.need, synced[i])
+        } else {
+            Sys.close(t.fd)
+            s.place_or_drop(t.need) catch { Err { code } => s.failed(t.need, code) }
+        }
+    }
+}
+
+fn Sync.delete(mut s: Sync, n: u64) needs { Sys } fails { Err } {
+    let d = s.needs[n]
+    if s.root(d.id).stopped { fail Err { code: E_STOPPED } }
+    if s.plan_need(n) is .Skip { return s.finish(n) }
+    let e = s.ix.ents[d.id.to_u64()]
+    if e.state != LIVE { return s.landed(n) }
+    let dir = s.parent_dir(d.id, false) catch {
+        Err { code } if code == ENOENT => return s.landed(n),
+        _ => ?
+    }
+    if e.kind != DIR {
+        s.take_out(n, dir, false)?
+        return s.landed(n)
+    }
+    let waiting = false
+    let ours = false
+    let c = e.child
+    while c != NIL {
+        if s.ix.at(c).state == LIVE { if s.ix.at(c).need > 0 { waiting = true } else { ours = true } }
+        c = s.ix.at(c).next
+    }
+    if ours {
+        // Внутри появилось наше: каталог остаётся и возвращается пиру.
+        s.ix.ents[d.id.to_u64()].ver = joined(e.ver, d.ver)
+        s.bump(d.id)
+        return s.finish(n)
+    }
+    if waiting { fail Err { code: E_WAIT } }
+    let r = Sys.rmdir(dir, s.ix.name_of(d.id))
+    if r != ENOTEMPTY && r != ENOENT { must(r)? }
+    s.landed(n)
+}
+
+fn Sync.pull(mut s: Sync) needs { Sys } {
+    let .Some(synced) = s.peer.synced else { return }
+    while s.next_need < s.needs.len() && s.asked < BATCH && s.asked_bytes < 64 << 20 {
+        let n = s.next_need
+        s.next_need += 1
+        if !(s.needs[n].st is .Idle) { continue }
+        if s.needs[n].dead {
+            s.dels.push(n)
+        } else {
+            s.start(n) catch { Err { code } => s.failed(n, code) }
+        }
+    }
+    if s.asked == 0 || s.pushed_in || s.ready.len() >= BATCH || s.ready_bytes > 64 << 20 { s.commit() }
+    if s.asked == 0 && s.next_need == s.needs.len() {
+        s.drop_partial()
+        // Дети идут после родителей, удалять надо наоборот; и только когда с удаляемых всё скопировано.
+        while s.dels.try_pop() is .Some(n) {
+            if s.needs[n].st is .Idle { s.delete(n) catch { Err { code } => s.failed(n, code) } }
+        }
+        if s.open_needs == 0 {
+            if s.needs.len() > 0 { s.clear_needs() }
+            s.log.set_seen(s.peer.epoch, synced)
+        }
+    }
+    s.drop_dir()
+    s.log.save()
+}

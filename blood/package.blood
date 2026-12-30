@@ -1,0 +1,8 @@
+Package {
+    name: "mini_sync"
+    entry: "ms.main"
+    ffi: Ffi {
+        symbols: ["ms_*"]
+        common: Link { c_sources: ["sys.c"], c_flags: ["-O2"] }
+    }
+}
