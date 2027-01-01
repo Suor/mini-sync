@@ -23,6 +23,10 @@ export constexpr size_t BATCH = 512;
 constexpr size_t SYNCFS_FROM = 32;
 // Одновременные fsync складываются, и syncfs обгоняет их позже.
 constexpr size_t TOGETHER_MOST = 128;
+// Сколько просить вперёд: .git и очередь остального. Второе меньше: свежая правка ждёт всё, что уже в пути.
+constexpr u64 AHEAD = 64 << 20, AHEAD_LATE = 8 << 20;
+// Дольше принятое не лежит под временным именем, даже если пачка не набралась.
+constexpr i64 COMMIT_EVERY = 250;
 
 export bool fits(string_view path) {
     if (path.empty() || path.size() >= PATH || path.contains('\0')) return false;
@@ -39,7 +43,7 @@ export class Puller {
     };
     struct Need {
         u32 id;
-        bool dead;
+        bool dead, git;
         Stage stage;
         Meta m;
         Ver ver;
@@ -48,6 +52,8 @@ export class Puller {
         Meta src_m;             // с которой сняты хеши: только такая копия совпадёт с ответом
         bool resume;            // блоки берутся из partial
         Err err;
+
+        bool can_wait() const { return m.kind == Kind::file && !dead && !git; }
     };
     enum class Plan { skip, adopt, take, conflict };
     struct Temp {
@@ -61,14 +67,17 @@ export class Puller {
     const std::string own_name; // для имён копий-конфликтов
 
     Arena<Need> needs;
-    u32 open_needs = 0, next_need = 0;
-    Arena<u32> dels;
+    u32 open_needs = 0;
+    u32 next_need = 0; // каталоги, ссылки и .git идут по порядку, отсюда
+    Arena<u32> late;   // остальные файлы — после них и с конца: там самое свежее
+    Arena<u32> dels, git_dels;
     Table gone; // удалённые пиром файлы по размеру и mtime
     Buf targets;
-    size_t asked = 0;
+    std::vector<u32> asked; // запрошенное, на что ответ ещё не кончился
     u64 asked_bytes = 0, ready_bytes = 0;
     Temp temp{};
     std::vector<Temp> ready;
+    i64 ready_at = 0;    // с какого времени ready ждёт
     bool pushed = false; // пришло без запроса, большой файл впереди него не задержит
     struct {
         u32 id = NIL;
@@ -136,28 +145,31 @@ public:
         Need need{};
         need.id = id;
         need.dead = dead;
+        need.git = scan.in_git(id);
         need.m = rec.m;
         need.ver = rec.ver;
         need.target = u32(targets.size());
         need.target_len = u32(rec.target.size());
         need.src = NIL;
         targets.append(rec.target);
-        if (old && (old->stage == Stage::idle || old->stage == Stage::failed)) {
+        // В .git новое значение встаёт в конец: на старом месте ветка обогнала бы свои объекты.
+        if (old && !need.git && (old->stage == Stage::idle || old->stage == Stage::failed)) {
             *old = need;
-            next_need = std::min(next_need, e.need - 1);
+            queue(e.need - 1);
             return;
         }
         if (old) finish(*old);
         needs.push(need);
         open_needs++;
         e.need = u32(needs.size());
+        queue(e.need - 1);
     }
 
     void retry_failed() {
         for (u32 i = 0; i < needs.size(); i++) {
             if (needs[i].stage != Stage::failed) continue;
             needs[i].stage = Stage::idle;
-            next_need = std::min(next_need, i);
+            queue(i);
         }
     }
 
@@ -174,8 +186,10 @@ public:
         discard(temp);
         for (const Need &d : needs) ix[d.id].need = 0;
         clear_needs();
+        late.clear();
         dels.clear();
-        asked = 0;
+        git_dels.clear();
+        asked.clear();
         asked_bytes = ready_bytes = 0;
         scan.drop_dir();
     }
@@ -194,11 +208,16 @@ public:
         return all;
     }
 
+    // Когда ставить принятое, не дожидаясь пачки.
+    std::optional<i64> next_commit() const { return ready.empty() ? std::nullopt : std::optional(ready_at + COMMIT_EVERY); }
+
     void rest() {
         ready.shrink_to_fit();
         if (!needs.empty()) return;
         needs.rest();
+        late.rest();
         dels.rest();
+        git_dels.rest();
         targets.rest();
     }
 
@@ -214,7 +233,7 @@ public:
 
     // ---- Ответы пира ----
 
-    bool knows(u32 token) const { return token < needs.size(); }
+    bool knows(u32 token) const { return std::ranges::contains(asked, token); }
 
     void on(const msg::Data &m) {
         Need &d = needs[m.token];
@@ -228,7 +247,7 @@ public:
 
     void on(const msg::End &m) {
         Need &d = needs[m.token];
-        asked--;
+        asked.erase(std::ranges::find(asked, m.token));
         asked_bytes -= d.m.size;
         if (d.stage == Stage::asked) attempt(d, end_file(d, m.ok == 1));
         else if (d.stage == Stage::broken) d.stage = Stage::failed;
@@ -299,6 +318,10 @@ private:
         d.stage = Stage::done;
         open_needs--;
         ix[d.id].need = 0;
+    }
+    void queue(u32 n) {
+        if (needs[n].can_wait()) late.push(n);
+        else next_need = std::min(next_need, n);
     }
     void fail(Need &d, Err e) {
         d.stage = Stage::failed;
@@ -486,7 +509,7 @@ private:
                 }
         }
         d.stage = Stage::asked;
-        asked++;
+        asked.push_back(u32(&d - needs.data()));
         asked_bytes += d.m.size;
     }
 
@@ -550,6 +573,7 @@ private:
         // Большому запись начинаем сразу, пока идут остальные.
         if (d.m.size > BLOCK) sync_file_range(temp.fd, 0, 0, SYNC_FILE_RANGE_WRITE);
         d.stage = Stage::ready;
+        if (ready.empty()) ready_at = mono_ms();
         ready_bytes += d.m.size;
         ready.push_back(std::exchange(temp, {}));
         return {};
@@ -572,10 +596,8 @@ private:
     // ---- Пачка ----
 
     // Содержимое id обещано запросу, который ещё ждёт ответа.
-    bool used(u32 id, u32 first) const {
-        for (u32 i = first; i < next_need; i++)
-            if (needs[i].stage == Stage::asked && needs[i].src == id) return true;
-        return false;
+    bool used(u32 id) const {
+        return std::ranges::any_of(asked, [&](u32 n) { return needs[n].stage == Stage::asked && needs[n].src == id; });
     }
 
     static std::vector<Result<>> sync(std::span<const int> fds, bool git) {
@@ -590,15 +612,18 @@ private:
         return fds | std::views::transform([](int fd) { return done(fsync(fd)); }) | std::ranges::to<std::vector>();
     }
 
-    // Ставит принятое на место; внутри git — только то, перед чем уже ничего не ждут.
+    // Ставит принятое на место; внутри git — только то, перед чем в .git уже ничего не ждут.
     void commit() {
         if (ready.empty()) return;
         pushed = false;
-        const auto pending = std::ranges::find_if(needs, [](const Need &d) { return !d.dead && (d.stage == Stage::idle || d.stage == Stage::asked || d.stage == Stage::broken); });
-        const u32 first = u32(pending - needs.begin());
+        ready_at = mono_ms();
+        // Первое, чего ещё ждёт .git.
+        u32 first = next_need;
+        for (u32 n : asked)
+            if (needs[n].git && needs[n].stage != Stage::done) first = std::min(first, n);
         const auto later = std::ranges::stable_partition(ready, [&](const Temp &t) {
-            const u32 id = needs[t.need].id;
-            return !used(id, first) && (t.need < first || !scan.in_git(id));
+            const Need &d = needs[t.need];
+            return !used(d.id) && (t.need < first || !d.git);
         });
         ready_bytes = 0;
         for (const Temp &t : later) ready_bytes += needs[t.need].m.size;
@@ -606,7 +631,7 @@ private:
         const std::span batch(ready.begin(), later.begin());
         if (batch.empty()) return;
         // После fsync btrfs хранит и новое имя, после syncfs — нет: ветка git обогнала бы уже поставленные объекты.
-        const bool git = std::ranges::any_of(batch, [&](const Temp &t) { return scan.in_git(needs[t.need].id); });
+        const bool git = std::ranges::any_of(batch, [&](const Temp &t) { return needs[t.need].git; });
         const auto synced = sync(batch | std::views::transform([](const Temp &t) { return int(t.fd); }) | std::ranges::to<std::vector>(), git);
         for (const auto [t, r] : std::views::zip(batch, synced)) {
             Need &d = needs[t.need];
@@ -648,23 +673,47 @@ private:
         return landed(d);
     }
 
-    bool pull_all() {
-        while (next_need < needs.size() && asked < BATCH && asked_bytes < 64 << 20) {
-            const u32 n = next_need++;
-            Need &d = needs[n];
-            if (d.stage != Stage::idle) continue;
-            if (d.dead) dels.push(n);
-            else attempt(d, start(d));
-        }
-        if (!asked || pushed || ready.size() >= BATCH || ready_bytes > 64 << 20) commit();
-        if (asked || next_need < needs.size()) return false;
-        drop_partial();
-        // Дети идут после родителей, удалять надо наоборот; и только когда с удаляемых всё скопировано.
-        while (!dels.empty()) {
-            Need &d = needs[dels[dels.size() - 1]];
-            dels.cut(dels.size() - 1);
+    void erase_all(Arena<u32> &list) {
+        // Дети идут после родителей, удалять надо наоборот.
+        while (!list.empty()) {
+            Need &d = needs[pop(list)];
             if (d.stage == Stage::idle) attempt(d, erase(d));
         }
+    }
+    static u32 pop(Arena<u32> &list) {
+        const u32 n = list[list.size() - 1];
+        list.cut(list.size() - 1);
+        return n;
+    }
+
+    bool git_waits() const {
+        return next_need < needs.size() || std::ranges::any_of(asked, [&](u32 n) { return needs[n].git; })
+            || std::ranges::any_of(ready, [&](const Temp &t) { return needs[t.need].git; });
+    }
+
+    bool pull_all() {
+        while (asked.size() < BATCH) {
+            u32 n;
+            if (next_need < needs.size()) {
+                if (asked_bytes >= AHEAD) break;
+                n = next_need++;
+                if (needs[n].can_wait()) continue;
+            } else if (!late.empty() && asked_bytes < AHEAD_LATE) {
+                n = pop(late);
+            } else {
+                break;
+            }
+            Need &d = needs[n];
+            if (d.stage != Stage::idle) continue;
+            if (d.dead) (d.git ? git_dels : dels).push(n);
+            else attempt(d, start(d));
+        }
+        if (asked.empty() || pushed || ready.size() >= BATCH || ready_bytes > 64 << 20 || !ready.empty() && mono_ms() >= *next_commit()) commit();
+        // Удалять — только когда с удаляемых всё скопировано.
+        if (!git_dels.empty() && !git_waits()) erase_all(git_dels);
+        if (!asked.empty() || !late.empty() || next_need < needs.size()) return false;
+        drop_partial();
+        erase_all(dels);
         return !open_needs;
     }
 };

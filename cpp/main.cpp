@@ -162,6 +162,7 @@ public:
             if (link.fd() < 0) due = std::min(due, next_dial);
             if (!listener) due = std::min(due, next_bind);
             if (config_due) due = std::min(due, *config_due);
+            if (const auto t = link.next_commit()) due = std::min(due, *t);
             if (!calm) due = std::min(due, next_events);
             // Буфер ушёл весь, а слать ещё есть что: сокет об этом не разбудит.
             if (scan.rescan || ix.greeted && !link.queued() && link.more_to_send()) due = now;

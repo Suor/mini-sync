@@ -54,8 +54,8 @@ class Peer:
         self.entry(*entry)
         self.synced()
 
-    def entry(self, path, size, mtime, ver, state=LIVE):
-        self.send(ENTRIES, struct.pack("<HBBHQqIIQ", 0, state, FILE, 0o644, size, mtime, 0, ver, 1) + text(path) + text(b""))
+    def entry(self, path, size, mtime, ver, state=LIVE, seen=0):
+        self.send(ENTRIES, struct.pack("<HBBHQqIIQ", 0, state, FILE, 0o644, size, mtime, seen, ver, 1) + text(path) + text(b""))
 
     def synced(self):
         self.send(SYNCED, struct.pack("<Q", 1))
@@ -112,6 +112,55 @@ def test_git_ref_comes_after_its_objects(node):
     assert p.files() == [b"repo/.git/ref"]
     p.sock.close()
     assert Peer(node.port).files() == [b"repo/.git/object", b"repo/.git/ref"]
+
+
+def asked(p):
+    """Путь следующего запроса и его номер."""
+    body = p.next(REQUEST)[1]
+    n, = struct.unpack_from("<H", body, 14)
+    return body[16:16 + n].decode(), struct.unpack_from("<I", body)[0]
+
+
+def test_git_and_fresh_files_go_before_the_backlog(node):
+    git = node.dir / "repo/.git"
+    git.mkdir(parents=True)
+    (git / "MERGE_HEAD").write_bytes(b"1")
+    node.start()
+    p = Peer(node.port)
+    p.next(SYNCED)
+    log, mtime = os.urandom(5_000_000), 5 * SEC + 1
+    p.entry(b"repo/.git/ref", 200_000, mtime, 9)
+    for i in range(4):
+        p.entry(b"log%d" % i, len(log), mtime, 9)
+    p.entry(b"repo/.git/object", 200_001, mtime, 9)
+    p.entry(b"repo/.git/ref", 200_002, mtime, 10)
+    p.entry(b"repo/.git/MERGE_HEAD", 0, mtime, 9, DEAD, 1 << 31)
+    p.synced()
+
+    def answer(path, body):
+        got, t = asked(p)
+        assert got == path
+        for off in range(0, len(body), 128 << 10):
+            p.data(t, off, body[off:off + (128 << 10)])
+        p.end(t)
+
+    answer("repo/.git/object", b"o" * 200_001)
+    answer("repo/.git/ref", b"r" * 200_002)
+    # Журналы ещё в пути, а в .git всё уже на месте.
+    until(lambda: sorted(x.name for x in git.iterdir()) == ["object", "ref"])
+    assert (git / "ref").read_bytes() == b"r" * 200_002
+
+    last = [asked(p) for _ in range(2)]
+    assert [path for path, _ in last] == ["log3", "log2"]
+    p.file(b"fresh", 300_000, mtime, 9)
+    p.file(b"repo/.git/late", 300_000, mtime, 9)
+    for _, t in last:
+        for off in range(0, len(log), 128 << 10):
+            p.data(t, off, log[off:off + (128 << 10)])
+        p.end(t)
+    answer("repo/.git/late", b"l" * 300_000)
+    answer("fresh", b"f" * 300_000)
+    assert [asked(p)[0] for _ in range(2)] == ["log1", "log0"]
 
 
 def test_retry_waits_for_the_old_answer(node):
@@ -203,12 +252,12 @@ def test_received_is_placed_on_disconnect(node):
     p = Peer(node.port)
     for name in (b"a", b"b", b"c"):
         p.file(name, 1, 5 * SEC + 1, 9)
-    a, b, c = p.token(), p.token(), p.token()
-    p.data(a, 0, b"1")
-    p.end(a)
+    (first, t), *_ = [asked(p) for _ in range(3)]
+    p.data(t, 0, b"1")
+    p.end(t)
     p.sock.close()
     until(lambda: "peer=offline" in node.ctl("status"))
-    assert sorted(x.name for x in node.dir.iterdir()) == ["a"]
+    assert sorted(x.name for x in node.dir.iterdir()) == [first]
 
 
 def test_content_without_request(node):

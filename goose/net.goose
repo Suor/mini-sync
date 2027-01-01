@@ -230,7 +230,7 @@ fn message(kind: u8, c: Cur&) -> i64 {
         },
         DATA, END => {
             let n: i64 = get32(c);
-            if n >= needs.len { return E_TORN; }
+            if !contains(asked, n) { return E_TORN; }
             var r = 0;
             if kind == DATA {
                 let off = get64(c) as! i64;

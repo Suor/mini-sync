@@ -196,7 +196,7 @@ static i64 message(u8 kind, Cur *c) {
     case END: {
         u32 n = get32(c);
         u64 off = kind == DATA ? get64(c) : 0;
-        if (c->bad || n >= nneeds) return E_TORN;
+        if (c->bad || !is_asked(n)) return E_TORN;
         if (kind == DATA) on_data(n, off, c->p, left(c));
         else on_end(n, get8(c) == 1);
         break;

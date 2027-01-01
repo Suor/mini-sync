@@ -6,25 +6,36 @@
 // Одновременные fsync складываются, и syncfs обгоняет их позже.
 #define TOGETHER_MOST 128
 
+// Сколько просить вперёд: .git и очередь остального. Второе меньше: свежая правка ждёт всё, что уже в пути.
+#define AHEAD (64 << 20)
+#define AHEAD_LATE (8 << 20)
+// Дольше принятое не лежит под временным именем, даже если пачка не набралась.
+#define COMMIT_EVERY 250
+
 enum { SKIP, ADOPT, TAKE, CONFLICT };
 typedef struct { u32 need; int fd; } Temp;
 
 Need *needs;
 u32 nneeds;
-static u32 open_needs, next_need;
-static u32 *dels, ndels;
+static u32 open_needs;
+static u32 next_need; // каталоги, ссылки и .git идут по порядку, отсюда
+static u32 *late, nlate; // остальные файлы — после них и с конца: там самое свежее
+static u32 *dels, ndels, *git_dels, ngit_dels;
 static u32 *gone, ngone, gone_slots; // удалённые пиром файлы по размеру и mtime
 static Buf targets;
-static u32 asked;
+static u32 asked[BATCH], nasked; // запрошенное, на что ответ ещё не кончился
 static u64 asked_bytes, ready_bytes;
 static Temp temp = { .fd = -1 }, ready[2 * BATCH];
 static u32 nready;
+static i64 ready_at; // с какого времени ready ждёт
 static bool pushed; // пришло без запроса, большой файл впереди него не задержит
 static struct { u32 id; int fd; char name[48]; } partial = { .fd = -1 }; // файл, недокачанный до обрыва
 
 void init_pull(void) {
     needs = reserve(1ull << 34);
+    late = reserve(1ull << 32);
     dels = reserve(1ull << 32);
+    git_dels = reserve(1ull << 32);
 }
 
 static const char *target(const Need *d) { return d->target_len ? (char *)targets.p + d->target : ""; }
@@ -99,6 +110,13 @@ static void gone_add(u32 id) {
 
 static void finish(Need *d);
 
+static bool can_wait(const Need *d) { return d->m.kind == K_FILE && !d->dead && !d->git; }
+
+static void queue(u32 n) {
+    if (can_wait(&needs[n])) late[nlate++] = n;
+    else next_need = min(next_need, n);
+}
+
 void receive(const Rec *rec, u32 root) {
     if (!fits(rec->path, rec->path_len) || gate(&folders[root].rules, rec->path, rec->path_len, rec->m.kind == K_DIR) == SHUT) return;
     bool dead = rec->state == DEAD;
@@ -125,13 +143,14 @@ void receive(const Rec *rec, u32 root) {
     // Эту версию уже просим, объявили её повторно.
     if (e->need && needs[e->need - 1].st != FAILED && !memcmp(needs[e->need - 1].ver, rec->ver, sizeof rec->ver)) return;
     if (dead && e->kind == K_FILE && e->size > 0) gone_add(id);
-    Need need = { .id = id, .dead = dead, .m = rec->m, .ver = { rec->ver[0], rec->ver[1] }, .target = targets.len, .target_len = rec->target_len, .src = NIL };
+    Need need = { .id = id, .dead = dead, .git = in_git(id), .m = rec->m, .ver = { rec->ver[0], rec->ver[1] }, .target = targets.len, .target_len = rec->target_len, .src = NIL };
     put(&targets, rec->target, rec->target_len);
     if (e->need) {
         Need *old = &needs[e->need - 1];
-        if (old->st == IDLE || old->st == FAILED) {
+        // В .git новое значение встаёт в конец: на старом месте ветка обогнала бы свои объекты.
+        if (!need.git && (old->st == IDLE || old->st == FAILED)) {
             *old = need;
-            next_need = min(next_need, e->need - 1);
+            queue(e->need - 1);
             return;
         }
         old->st = DONE;
@@ -140,6 +159,7 @@ void receive(const Rec *rec, u32 root) {
     needs[nneeds++] = need;
     open_needs++;
     e->need = nneeds;
+    queue(nneeds - 1);
 }
 
 static void finish(Need *d) {
@@ -157,14 +177,16 @@ void retry_failed(void) {
     for (u32 i = 0; i < nneeds; i++) {
         if (needs[i].st != FAILED) continue;
         needs[i].st = IDLE;
-        next_need = min(next_need, i);
+        queue(i);
     }
 }
 
 static void clear_needs(void) {
     release(needs, nneeds * sizeof *needs);
+    release(late, nlate * sizeof *late);
     release(dels, nneeds * sizeof *dels);
-    nneeds = 0;
+    release(git_dels, nneeds * sizeof *git_dels);
+    nneeds = nlate = 0;
     clear(&targets);
     unreserve(gone, gone_slots * sizeof *gone);
     gone = 0;
@@ -223,7 +245,7 @@ void reset_needs(bool keep) {
     drop_temp();
     for (u32 i = 0; i < nneeds; i++) ents[needs[i].id].need = 0;
     clear_needs();
-    nready = ndels = asked = 0;
+    nready = ndels = ngit_dels = nasked = 0;
     asked_bytes = ready_bytes = 0;
     drop_dir();
 }
@@ -413,7 +435,7 @@ static void ask(Need *d) {
     }
     end_frame(at);
     d->st = ASKED;
-    asked++;
+    asked[nasked++] = d - needs;
     asked_bytes += d->m.size;
 }
 
@@ -491,6 +513,7 @@ static i64 arrived(Need *d) {
     // Большому запись начинаем сразу, пока идут остальные.
     if (d->m.size > BLOCK) sync_file_range(temp.fd, 0, 0, SYNC_FILE_RANGE_WRITE);
     d->st = READY;
+    if (!nready) ready_at = mono_ms();
     ready_bytes += d->m.size;
     ready[nready++] = temp;
     temp.fd = -1;
@@ -507,9 +530,17 @@ static i64 end_file(Need *d, bool ok) {
     return arrived(d);
 }
 
+bool is_asked(u32 n) {
+    for (u32 i = 0; i < nasked; i++)
+        if (asked[i] == n) return true;
+    return false;
+}
+
 void on_end(u32 n, bool ok) {
     Need *d = &needs[n];
-    asked--;
+    u32 at = 0;
+    while (asked[at] != n) at++;
+    for (nasked--; at < nasked; at++) asked[at] = asked[at + 1];
     asked_bytes -= d->m.size;
     if (d->st == ASKED) {
         i64 r = end_file(d, ok);
@@ -554,23 +585,26 @@ void on_content(u32 id, u32 v0, u32 v1, const u8 *p, size_t len) {
 }
 
 // Содержимое id обещано запросу, который ещё ждёт ответа.
-static bool used(u32 id, u32 first) {
-    for (u32 i = first; i < next_need; i++)
-        if (needs[i].st == ASKED && needs[i].src == id) return true;
+static bool used(u32 id) {
+    for (u32 i = 0; i < nasked; i++)
+        if (needs[asked[i]].st == ASKED && needs[asked[i]].src == id) return true;
     return false;
 }
 
-// Ставит принятое на место; внутри git — только то, перед чем уже ничего не ждут.
+// Ставит принятое на место; внутри git — только то, перед чем в .git уже ничего не ждут.
 static void commit(void) {
     if (!nready) return;
     pushed = false;
-    u32 first = 0, n = 0, nrest = 0;
-    while (first < nneeds && (needs[first].dead || needs[first].st != IDLE && needs[first].st != ASKED && needs[first].st != BROKEN)) first++;
+    ready_at = mono_ms();
+    // Первое, чего ещё ждёт .git.
+    u32 first = next_need, n = 0, nrest = 0;
+    for (u32 i = 0; i < nasked; i++)
+        if (needs[asked[i]].git && needs[asked[i]].st != DONE) first = min(first, asked[i]);
     Temp rest[nready];
     ready_bytes = 0;
     for (u32 i = 0; i < nready; i++) {
         const Need *d = &needs[ready[i].need];
-        if (!used(d->id, first) && (ready[i].need < first || !in_git(d->id))) {
+        if (!used(d->id) && (ready[i].need < first || !d->git)) {
             ready[n++] = ready[i];
         } else {
             rest[nrest++] = ready[i];
@@ -584,7 +618,7 @@ static void commit(void) {
     bool git = false;
     for (u32 i = 0; i < n; i++) {
         fds[i] = ready[i].fd;
-        git = git || in_git(needs[ready[i].need].id);
+        git = git || needs[ready[i].need].git;
         // Иначе fsync ждал бы каждый файл отдельно.
         if (n > 1 && n < TOGETHER_MOST) sync_file_range(fds[i], 0, 0, SYNC_FILE_RANGE_WRITE);
     }
@@ -638,32 +672,62 @@ static i64 delete(Need *d) {
 void rest_pull(void) {
     if (nneeds) return;
     give_back(needs);
+    give_back(late);
     give_back(dels);
+    give_back(git_dels);
     give_back(targets.p);
 }
 
+static void delete_all(const u32 *list, u32 *n) {
+    // Дети идут после родителей, удалять надо наоборот.
+    while (*n) {
+        Need *d = &needs[list[--*n]];
+        if (d->st != IDLE) continue;
+        i64 r = delete(d);
+        if (r < 0) fail(d, r);
+    }
+}
+
+static bool git_waits(void) {
+    for (u32 i = 0; i < nasked; i++)
+        if (needs[asked[i]].git) return true;
+    for (u32 i = 0; i < nready; i++)
+        if (needs[ready[i].need].git) return true;
+    return next_need < nneeds;
+}
+
+// Когда ставить принятое, не дожидаясь пачки; -1, если нечего.
+i64 next_commit(void) { return nready && peer.has_synced ? ready_at + COMMIT_EVERY : -1; }
+
 // Доводит принятое до диска; true, когда не осталось ничего.
 static bool pull_all(void) {
-    while (next_need < nneeds && asked < BATCH && asked_bytes < 64 << 20) {
-        Need *d = &needs[next_need++];
+    while (nasked < BATCH) {
+        u32 i;
+        if (next_need < nneeds) {
+            if (asked_bytes >= AHEAD) break;
+            i = next_need++;
+            if (can_wait(&needs[i])) continue;
+        } else if (nlate && asked_bytes < AHEAD_LATE) {
+            i = late[--nlate];
+        } else {
+            break;
+        }
+        Need *d = &needs[i];
         if (d->st != IDLE) continue;
         if (d->dead) {
-            dels[ndels++] = d - needs;
+            if (d->git) git_dels[ngit_dels++] = i;
+            else dels[ndels++] = i;
             continue;
         }
         i64 r = start(d);
         if (r < 0) fail(d, r);
     }
-    if (!asked || pushed || nready >= BATCH || ready_bytes > 64 << 20) commit();
-    if (asked || next_need < nneeds) return false;
+    if (!nasked || pushed || nready >= BATCH || ready_bytes > 64 << 20 || nready && mono_ms() >= next_commit()) commit();
+    // Удалять — только когда с удаляемых всё скопировано.
+    if (ngit_dels && !git_waits()) delete_all(git_dels, &ngit_dels);
+    if (nasked || nlate || next_need < nneeds) return false;
     drop_partial();
-    // Дети идут после родителей, удалять надо наоборот; и только когда с удаляемых всё скопировано.
-    while (ndels) {
-        Need *d = &needs[dels[--ndels]];
-        if (d->st != IDLE) continue;
-        i64 r = delete(d);
-        if (r < 0) fail(d, r);
-    }
+    delete_all(dels, &ndels);
     return !open_needs;
 }
 

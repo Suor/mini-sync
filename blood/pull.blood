@@ -4,6 +4,11 @@ namespace ms
 const BLOCK: u64 = 128 << 10
 /// Файлов в одной пачке записи; каждый держит дескриптор, а их обычно не больше 1024.
 const BATCH: u64 = 512
+/// Сколько просить вперёд: .git и очередь остального. Второе меньше: свежая правка ждёт всё, что уже в пути.
+const AHEAD: u64 = 64 << 20
+const AHEAD_LATE: u64 = 8 << 20
+/// Дольше принятое не лежит под временным именем, даже если пачка не набралась.
+const COMMIT_EVERY: i64 = 250
 /// С какого размера пачки один syncfs выгоднее отдельных fsync: на btrfs они не складываются.
 const SYNCFS_FROM: u64 = 32
 /// Одновременные fsync складываются, и syncfs обгоняет их позже.
@@ -24,6 +29,7 @@ enum St {
 struct Need {
     id: u32
     dead: bool
+    git: bool
     m: Meta
     ver: [u32; 2]
     /// Место и длина в targets.
@@ -49,6 +55,8 @@ struct Partial { id: u32, fd: i32, name: str }
 enum Plan { Skip, Adopt, Take, Conflict }
 
 fn Sync.target(s: Sync, d: Need) -> [u8] { s.targets[d.target.to_u64()..(d.target + d.target_len).to_u64()] }
+
+fn Need.can_wait(d: Need) -> bool { d.m.kind == FILE && !d.dead && !d.git }
 
 /// Обе стороны обязаны выбрать одного победителя.
 fn newer(a: Meta, av: [u32; 2], b: Meta, bv: [u32; 2]) -> bool {
@@ -132,14 +140,14 @@ fn Sync.receive(mut s: Sync, rec: Rec, root: u32) {
     // Эту версию уже просим, объявили её повторно.
     if e.need > 0 && !(s.needs[e.need.to_u64() - 1].st is .Failed) && s.needs[e.need.to_u64() - 1].ver == rec.ver { return }
     if dead && e.kind == FILE && e.size > 0 { s.gone.insert((e.size, e.mtime), id) }
-    let need = Need { id, dead, m: rec.m, ver: rec.ver, target: s.targets.len().to_u32(), target_len: rec.target.len().to_u32() }
+    let need = Need { id, dead, git: s.ix.in_git(id), m: rec.m, ver: rec.ver, target: s.targets.len().to_u32(), target_len: rec.target.len().to_u32() }
     s.targets.push_bytes(rec.target)
     if e.need > 0 {
         let at = e.need.to_u64() - 1
-        if s.needs[at].st is .Idle | .Failed {
+        // В .git новое значение встаёт в конец: на старом месте ветка обогнала бы свои объекты.
+        if s.needs[at].st is .Idle | .Failed && !need.git {
             s.needs[at] = need
-            s.next_need = std.num.min(s.next_need, at)
-            return
+            return s.queue(at)
         }
         s.needs[at].st = .Done
         s.open_needs -= 1
@@ -147,6 +155,11 @@ fn Sync.receive(mut s: Sync, rec: Rec, root: u32) {
     s.needs.push(need)
     s.open_needs += 1
     s.ix.ents[id.to_u64()].need = s.needs.len().to_u32()
+    s.queue(s.needs.len() - 1)
+}
+
+fn Sync.queue(mut s: Sync, n: u64) {
+    if s.needs[n].can_wait() { s.late.push(n) } else { s.next_need = std.num.min(s.next_need, n) }
 }
 
 fn Sync.finish(mut s: Sync, n: u64) {
@@ -164,7 +177,7 @@ fn Sync.retry_failed(mut s: Sync) {
     for n in 0..s.needs.len() {
         if s.needs[n].st is .Failed {
             s.needs[n].st = .Idle
-            s.next_need = std.num.min(s.next_need, n)
+            s.queue(n)
         }
     }
 }
@@ -192,8 +205,10 @@ fn Sync.reset_needs(mut s: Sync, keep: bool) needs { Sys } {
     s.drop_temp()
     for d in s.needs { s.ix.ents[d.id.to_u64()].need = 0 }
     s.clear_needs()
+    s.late.clear()
     s.dels.clear()
-    s.asked = 0
+    s.git_dels.clear()
+    s.asked.clear()
     s.asked_bytes = 0
     s.ready_bytes = 0
     s.drop_dir()
@@ -446,7 +461,7 @@ fn Sync.ask(mut s: Sync, n: u64) needs { Sys } {
     s.end_frame(at)
     d.st = .Asked
     s.needs[n] = d
-    s.asked += 1
+    s.asked.push(n)
     s.asked_bytes += d.m.size
 }
 
@@ -492,11 +507,11 @@ fn Sync.on_data(mut s: Sync, n: u64, off: i64, bytes: [u8]) needs { Sys } fails 
     must(Sys.pwrite(f, bytes, off))?
 }
 
-// Ответ, которого не просили, не должен уронить программу.
+// Размер назвал пир: лживый не должен уронить программу.
 @overflow(wrap)
 fn Sync.on_end(mut s: Sync, n: u64, good: bool) needs { Sys } fails { Err } {
     let d = s.needs[n]
-    s.asked -= 1
+    s.asked.retain { a => a != n }
     s.asked_bytes -= d.m.size
     if !(d.st is .Asked) || !good {
         s.drop_temp()
@@ -522,6 +537,7 @@ fn Sync.arrived(mut s: Sync, n: u64) needs { Sys } fails { Err } {
     // Большому запись начинаем сразу, пока идут остальные.
     if s.needs[n].m.size > BLOCK { Sys.start_write(t.fd) }
     s.needs[n].st = .Ready
+    if s.ready.len() == 0 { s.ready_at = Sys.mono() }
     s.ready_bytes += s.needs[n].m.size
     s.ready.push(t)
     s.temp = .None
@@ -564,23 +580,24 @@ fn Sync.take_content(mut s: Sync, n: u64, bytes: [u8]) needs { Sys } fails { Err
 }
 
 /// Содержимое id обещано запросу, который ещё ждёт ответа.
-fn Sync.used(s: Sync, id: u32, first: u64) -> bool {
-    for i in first..s.next_need { if s.needs[i].st is .Asked && s.needs[i].src == id { return true } }
+fn Sync.used(s: Sync, id: u32) -> bool {
+    for n in s.asked { if s.needs[n].st is .Asked && s.needs[n].src == id { return true } }
     false
 }
 
-/// Ставит принятое на место; внутри git — только то, перед чем уже ничего не ждут.
+/// Ставит принятое на место; внутри git — только то, перед чем в .git уже ничего не ждут.
 fn Sync.commit(mut s: Sync) needs { Sys } {
     if s.ready.len() == 0 { return }
     s.pushed_in = false
-    let first: u64 = 0
-    while first < s.needs.len() && (s.needs[first].dead || s.needs[first].st is .Ready | .Failed | .Done) { first += 1 }
+    // Первое, чего ещё ждёт .git.
+    let first = s.next_need
+    for n in s.asked { if s.needs[n].git && !(s.needs[n].st is .Done) { first = std.num.min(first, n) } }
     let now: Vec<Temp> = []
     let ready = std.mem.take(mut s.ready)
     s.ready_bytes = 0
+    s.ready_at = Sys.mono()
     for t in ready {
-        let id = s.needs[t.need].id
-        if !s.used(id, first) && (t.need < first || !s.ix.in_git(id)) {
+        if !s.used(s.needs[t.need].id) && (t.need < first || !s.needs[t.need].git) {
             now.push(t)
         } else {
             s.ready.push(t)
@@ -593,7 +610,7 @@ fn Sync.commit(mut s: Sync) needs { Sys } {
     // После fsync btrfs хранит и новое имя, после syncfs — нет: ветка git обогнала бы уже поставленные объекты.
     let git = false
     for t in now {
-        git = git || s.ix.in_git(s.needs[t.need].id)
+        git = git || s.needs[t.need].git
         fds.push(t.fd)
         synced.push(0)
         // Иначе fsync ждал бы каждый файл отдельно.
@@ -649,25 +666,47 @@ fn Sync.delete(mut s: Sync, n: u64) needs { Sys } fails { Err } {
     s.landed(n)
 }
 
+fn Sync.delete_all(mut s: Sync, move dels: Vec<u64>) needs { Sys } {
+    // Дети идут после родителей, удалять надо наоборот.
+    while dels.try_pop() is .Some(n) {
+        if s.needs[n].st is .Idle { s.delete(n) catch { Err { code } => s.failed(n, code) } }
+    }
+}
+
+fn Sync.git_busy(s: Sync) -> bool {
+    for n in s.asked { if s.needs[n].git { return true } }
+    for t in s.ready { if s.needs[t.need].git { return true } }
+    false
+}
+
 fn Sync.pull(mut s: Sync) needs { Sys } {
     let .Some(synced) = s.peer.synced else { return }
-    while s.next_need < s.needs.len() && s.asked < BATCH && s.asked_bytes < 64 << 20 {
+    while s.asked.len() < BATCH {
         let n = s.next_need
-        s.next_need += 1
+        if n < s.needs.len() {
+            if s.asked_bytes >= AHEAD { break }
+            s.next_need += 1
+            if s.needs[n].can_wait() { continue }
+        } else if s.asked_bytes < AHEAD_LATE && s.late.try_pop() is .Some(last) {
+            n = last
+        } else {
+            break
+        }
         if !(s.needs[n].st is .Idle) { continue }
         if s.needs[n].dead {
-            s.dels.push(n)
+            if s.needs[n].git { s.git_dels.push(n) } else { s.dels.push(n) }
         } else {
             s.start(n) catch { Err { code } => s.failed(n, code) }
         }
     }
-    if s.asked == 0 || s.pushed_in || s.ready.len() >= BATCH || s.ready_bytes > 64 << 20 { s.commit() }
-    if s.asked == 0 && s.next_need == s.needs.len() {
+    let waited = s.ready.len() > 0 && Sys.mono() >= s.ready_at + COMMIT_EVERY
+    if s.asked.len() == 0 || s.pushed_in || s.ready.len() >= BATCH || s.ready_bytes > 64 << 20 || waited { s.commit() }
+    // Удалять — только когда с удаляемых всё скопировано.
+    let in_order = s.next_need == s.needs.len()
+    if in_order && !s.git_busy() { s.delete_all(std.mem.take(mut s.git_dels)) }
+    if s.asked.len() == 0 && in_order && s.late.len() == 0 {
         s.drop_partial()
-        // Дети идут после родителей, удалять надо наоборот; и только когда с удаляемых всё скопировано.
-        while s.dels.try_pop() is .Some(n) {
-            if s.needs[n].st is .Idle { s.delete(n) catch { Err { code } => s.failed(n, code) } }
-        }
+        s.delete_all(std.mem.take(mut s.dels))
         if s.open_needs == 0 {
             if s.needs.len() > 0 { s.clear_needs() }
             s.log.set_seen(s.peer.epoch, synced)

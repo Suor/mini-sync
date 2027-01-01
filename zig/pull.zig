@@ -20,6 +20,11 @@ const cwd = linux.AT.FDCWD;
 
 /// Файлов в одной пачке записи; каждый держит дескриптор, а их обычно не больше 1024.
 pub const batch = 512;
+/// Сколько просить вперёд: `.git` и очередь остального. Второе меньше: свежая правка ждёт всё, что уже в пути.
+const ahead = 64 << 20;
+const ahead_late = 8 << 20;
+/// Дольше принятое не лежит под временным именем, даже если пачка не набралась.
+const commit_every = 250;
 /// С какого размера пачки один syncfs выгоднее отдельных fsync: на btrfs они не складываются.
 const syncfs_from = 32;
 /// Одновременные fsync складываются, и syncfs обгоняет их позже.
@@ -28,6 +33,7 @@ const together_most = 128;
 pub const Need = struct {
     id: u32,
     dead: bool,
+    git: bool,
     st: enum {
         idle,
         asked,
@@ -43,6 +49,10 @@ pub const Need = struct {
     src_m: Meta = .{}, // с которой сняты хеши: только такая копия совпадёт с ответом
     again: bool = false, // блоки берутся из partial
     err: Fail = error.Changed,
+
+    fn canWait(d: *const Need) bool {
+        return d.m.kind == .file and !d.dead and !d.git;
+    }
 };
 const Temp = struct { need: u32, fd: Fd };
 const Plan = enum { skip, adopt, take, conflict };
@@ -50,16 +60,19 @@ const Plan = enum { skip, adopt, take, conflict };
 var gpa: mem.Allocator = undefined;
 pub var needs: sys.Table(Need) = undefined;
 var targets: sys.Bytes = undefined;
+var late: sys.Table(u32) = undefined; // обычные файлы — после остального и с конца: там самое свежее
 var dels: sys.Table(u32) = undefined;
+var git_dels: sys.Table(u32) = undefined;
 var open_needs: u32 = 0;
-var next_need: u32 = 0;
+var next_need: u32 = 0; // каталоги, ссылки и .git идут по порядку, отсюда
 var gone: []u32 = &.{}; // удалённые пиром файлы по размеру и mtime
 var ngone: u32 = 0;
-var asked: u32 = 0;
+var asked: sys.Table(u32) = undefined; // запрошенное, на что ответ ещё не кончился
 var asked_bytes: u64 = 0;
 var ready_bytes: u64 = 0;
 var temp: ?Temp = null;
 var ready: sys.Table(Temp) = undefined;
+var ready_at: i64 = 0; // с какого времени ready ждёт
 var pushed = false; // пришло без запроса, большой файл впереди него не задержит
 var partial: ?struct { id: u32, need: u32, fd: Fd } = null; // файл, недокачанный до обрыва
 
@@ -67,7 +80,10 @@ pub fn init(allocator: mem.Allocator) void {
     gpa = allocator;
     needs = .init(1 << 27);
     targets = .init(1 << 34);
+    late = .init(1 << 30);
     dels = .init(1 << 30);
+    git_dels = .init(1 << 30);
+    asked = .init(batch);
     ready = .init(2 * batch);
 }
 
@@ -161,6 +177,10 @@ fn numberOf(d: *const Need) u32 {
     return @intCast(d - &needs.items[0]);
 }
 
+fn queue(n: u32) void {
+    if (needs.items[n].canWait()) late.add(n) else next_need = @min(next_need, n);
+}
+
 pub fn receive(r: *const index.Record, root: u32) void {
     if (!fits(r.path) or index.folders[root].rules.gate(r.path, r.kind == .dir) == .shut) return;
     const dead = r.state == .dead;
@@ -189,12 +209,12 @@ pub fn receive(r: *const index.Record, root: u32) void {
     if (dead and e.kind == .file and e.size > 0) goneAdd(id);
     const target_at = targets.items.len;
     targets.addSlice(r.target);
-    const need: Need = .{ .id = id, .dead = dead, .m = r.meta(), .ver = r.ver, .target = targets.items[target_at..] };
+    const need: Need = .{ .id = id, .dead = dead, .git = scan.inGit(id), .m = r.meta(), .ver = r.ver, .target = targets.items[target_at..] };
     if (waiting) |old| {
-        if (old.st == .idle or old.st == .failed) {
+        // В .git новое значение встаёт в конец: на старом месте ветка обогнала бы свои объекты.
+        if (!need.git and (old.st == .idle or old.st == .failed)) {
             old.* = need;
-            next_need = @min(next_need, numberOf(old));
-            return;
+            return queue(numberOf(old));
         }
         old.st = .done;
         open_needs -= 1;
@@ -202,6 +222,7 @@ pub fn receive(r: *const index.Record, root: u32) void {
     needs.add(need);
     open_needs += 1;
     e.need = @intCast(needs.items.len);
+    queue(e.need - 1);
 }
 
 fn finish(d: *Need) void {
@@ -218,13 +239,15 @@ pub fn retryFailed() void {
     for (needs.items, 0..) |*d, i| {
         if (d.st != .failed) continue;
         d.st = .idle;
-        next_need = @min(next_need, i);
+        queue(@intCast(i));
     }
 }
 
 fn clearNeeds() void {
     needs.clear();
+    late.clear();
     dels.clear();
+    git_dels.clear();
     targets.clear();
     gpa.free(gone);
     gone = &.{};
@@ -279,7 +302,7 @@ pub fn resetNeeds(keep: bool) void {
     dropTemp();
     for (needs.items) |d| at(d.id).need = 0;
     clearNeeds();
-    asked = 0;
+    asked.items.len = 0;
     asked_bytes = 0;
     ready_bytes = 0;
     scan.dropDir();
@@ -458,7 +481,7 @@ fn ask(d: *Need) void {
     }
     net.end(start_at);
     d.st = .asked;
-    asked += 1;
+    asked.add(numberOf(d));
     asked_bytes +%= d.m.size;
 }
 
@@ -536,6 +559,7 @@ fn arrived(d: *Need) Fail!void {
     // Большому запись начинаем сразу, пока идут остальные.
     if (d.m.size > block) sys.startWriting(t.fd);
     d.st = .ready;
+    if (ready.items.len == 0) ready_at = sys.monoMs();
     ready_bytes +%= d.m.size;
     ready.add(t);
     temp = null;
@@ -550,10 +574,15 @@ fn endFile(d: *Need, ok: bool) Fail!void {
     try arrived(d);
 }
 /// Лишний ответ пира счёт испортить не должен.
-pub fn onEnd(n: u32, ok: bool) Fail!void {
+pub fn isAsked(n: u32) bool {
+    return mem.findScalar(u32, asked.items, n) != null;
+}
+
+pub fn onEnd(n: u32, ok: bool) void {
     const d = &needs.items[n];
-    if (asked == 0) return error.Torn;
-    asked -= 1;
+    const i = mem.findScalar(u32, asked.items, n).?;
+    @memmove(asked.items[i .. asked.items.len - 1], asked.items[i + 1 ..]);
+    asked.items.len -= 1;
     asked_bytes -%= d.m.size;
     switch (d.st) {
         .asked => endFile(d, ok) catch |e| fail(d, e),
@@ -593,9 +622,8 @@ pub fn onContent(id: u32, ver: Ver, data: []const u8) void {
 }
 
 /// Содержимое id обещано запросу, который ещё ждёт ответа.
-fn used(id: u32, first: usize) bool {
-    if (first >= next_need) return false;
-    for (needs.items[first..next_need]) |d| if (d.st == .asked and d.src == id) return true;
+fn used(id: u32) bool {
+    for (asked.items) |n| if (needs.items[n].st == .asked and needs.items[n].src == id) return true;
     return false;
 }
 
@@ -610,13 +638,16 @@ fn syncAll(fds: []const Fd, synced: []sys.Errno!void, git: bool) void {
     for (fds, synced) |fd, *result| result.* = sys.done(linux.fsync(fd));
 }
 
-/// Ставит принятое на место; внутри git — только то, перед чем уже ничего не ждут.
+/// Ставит принятое на место; внутри git — только то, перед чем в .git уже ничего не ждут.
 fn commit() void {
     if (ready.items.len == 0) return;
     pushed = false;
-    const first = for (needs.items, 0..) |*d, i| {
-        if (!d.dead and (d.st == .idle or d.st == .asked or d.st == .broken)) break i;
-    } else needs.items.len;
+    ready_at = sys.monoMs();
+    // Первое, чего ещё ждёт .git.
+    var first = next_need;
+    for (asked.items) |n| if (needs.items[n].git and needs.items[n].st != .done) {
+        first = @min(first, n);
+    };
     var now: [2 * batch]Temp = undefined;
     var fds: [2 * batch]Fd = undefined;
     var synced: [2 * batch]sys.Errno!void = undefined;
@@ -627,10 +658,10 @@ fn commit() void {
     ready_bytes = 0;
     for (ready.items) |t| {
         const d = &needs.items[t.need];
-        if (!used(d.id, first) and (t.need < first or !scan.inGit(d.id))) {
+        if (!used(d.id) and (t.need < first or !d.git)) {
             now[n] = t;
             fds[n] = t.fd;
-            git = git or scan.inGit(d.id);
+            git = git or d.git;
             n += 1;
         } else {
             ready.items[left] = t;
@@ -684,28 +715,55 @@ fn delete(d: *Need) Fail!void {
 
 pub fn rest() void {
     needs.rest();
+    late.rest();
     dels.rest();
+    git_dels.rest();
     targets.rest();
+}
+
+fn deleteAll(list: *sys.Table(u32)) void {
+    // Дети идут после родителей, удалять надо наоборот.
+    while (list.items.len > 0) {
+        const d = &needs.items[list.items[list.items.len - 1]];
+        list.items.len -= 1;
+        if (d.st == .idle) delete(d) catch |e| fail(d, e);
+    }
+}
+
+fn gitWaits() bool {
+    for (asked.items) |n| if (needs.items[n].git) return true;
+    for (ready.items) |t| if (needs.items[t.need].git) return true;
+    return next_need < needs.items.len;
+}
+
+/// Когда ставить принятое, не дожидаясь пачки.
+pub fn nextCommit() ?i64 {
+    return if (ready.items.len > 0 and net.peer.synced != null) ready_at + commit_every else null;
 }
 
 /// Доводит принятое до диска; true, когда не осталось ничего.
 fn pullAll() bool {
-    while (next_need < needs.items.len and asked < batch and asked_bytes < 64 << 20) {
-        const i = next_need;
-        next_need += 1;
+    while (asked.items.len < batch) {
+        var i = next_need;
+        if (i < needs.items.len) {
+            if (asked_bytes >= ahead) break;
+            next_need += 1;
+            if (needs.items[i].canWait()) continue;
+        } else if (late.items.len > 0 and asked_bytes < ahead_late) {
+            i = late.items[late.items.len - 1];
+            late.items.len -= 1;
+        } else break;
         const d = &needs.items[i];
         if (d.st != .idle) continue;
-        if (d.dead) dels.add(i) else start(d) catch |e| fail(d, e);
+        if (d.dead) (if (d.git) &git_dels else &dels).add(i) else start(d) catch |e| fail(d, e);
     }
-    if (asked == 0 or pushed or ready.items.len >= batch or ready_bytes > 64 << 20) commit();
-    if (asked > 0 or next_need < needs.items.len) return false;
+    const due = if (nextCommit()) |t| sys.monoMs() >= t else false;
+    if (asked.items.len == 0 or pushed or ready.items.len >= batch or ready_bytes > 64 << 20 or due) commit();
+    // Удалять — только когда с удаляемых всё скопировано.
+    if (git_dels.items.len > 0 and !gitWaits()) deleteAll(&git_dels);
+    if (asked.items.len > 0 or late.items.len > 0 or next_need < needs.items.len) return false;
     dropPartial();
-    // Дети идут после родителей, удалять надо наоборот; и только когда с удаляемых всё скопировано.
-    while (dels.items.len > 0) {
-        const d = &needs.items[dels.items[dels.items.len - 1]];
-        dels.items.len -= 1;
-        if (d.st == .idle) delete(d) catch |e| fail(d, e);
-    }
+    deleteAll(&dels);
     return open_needs == 0;
 }
 

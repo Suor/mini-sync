@@ -50,16 +50,23 @@ struct Sync {
     needs: Vec<Need> = []
     targets: Vec<u8> = []
     open_needs: u64 = 0
+    /// Каталоги, ссылки и .git идут по порядку, отсюда.
     next_need: u64 = 0
+    /// Остальные файлы — после них и с конца: там самое свежее.
+    late: Vec<u64> = []
     dels: Vec<u64> = []
+    git_dels: Vec<u64> = []
     /// Удаляемые файлы по размеру и mtime: пир мог их переименовать.
     gone: Map<(u64, i64), u32>
-    asked: u64 = 0
+    /// Запрошенное, на что ответ ещё не кончился.
+    asked: Vec<u64> = []
     asked_bytes: u64 = 0
     /// Файл, который сейчас пишется.
     temp: Option<Temp> = .None
     ready: Vec<Temp> = []
     ready_bytes: u64 = 0
+    /// С какого времени ready ждёт.
+    ready_at: i64 = 0
     /// Пришло без запроса, большой файл впереди него не задержит.
     pushed_in: bool = false
     partial: Option<Partial> = .None
@@ -281,7 +288,10 @@ fn Sync.rest(mut s: Sync) needs { Sys } {
     if s.quick.len() == 0 { s.quick = [] }
     if s.subs.len() == 0 { s.subs = [] }
     if s.needs.len() == 0 { s.needs = [] }
+    if s.late.len() == 0 { s.late = [] }
+    if s.asked.len() == 0 { s.asked = [] }
     if s.dels.len() == 0 { s.dels = [] }
+    if s.git_dels.len() == 0 { s.git_dels = [] }
     if s.log.buf.len() == 0 { s.log.buf = [] }
     Sys.trim()
 }
@@ -354,6 +364,7 @@ fn Sync.run(mut s: Sync, ctl: i32) needs { Sys } {
         let due = std.num.min(std.num.min(tick, next_scan), cleanup)
         if s.first_event >= 0 { due = std.num.min(due, s.settled_at()) }
         if s.peer.fd < 0 { due = std.num.min(due, dial) }
+        if s.ready.len() > 0 && s.peer.synced is .Some(_) { due = std.num.min(due, s.ready_at + COMMIT_EVERY) }
         if listener < 0 { due = std.num.min(due, next_bind) }
         if config_due >= 0 { due = std.num.min(due, config_due) }
         let calm = now >= next_events

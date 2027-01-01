@@ -6,6 +6,11 @@ import math { max, min }
 const block = 128 << 10
 // Файлов в одной пачке записи; каждый держит дескриптор, а их обычно не больше 1024.
 const batch = 512
+// Сколько просить вперёд: .git и очередь остального. Второе меньше: свежая правка ждёт всё, что уже в пути.
+const ahead = 64 << 20
+const ahead_late = 8 << 20
+// Дольше принятое не лежит под временным именем, даже если пачка не набралась.
+const commit_every = 250
 // С какого размера пачки один syncfs выгоднее отдельных fsync: на btrfs они не складываются.
 const syncfs_from = 32
 // Одновременные fsync складываются, и syncfs обгоняет их позже.
@@ -23,6 +28,7 @@ enum Stage as u8 {
 struct Need {
 	id         u32
 	dead       bool
+	git        bool
 	ver        [2]u32
 	target     int // место и длина в targets
 	target_len int
@@ -60,14 +66,17 @@ mut:
 	needs       []Need = growing[Need](64)
 	targets     []u8   = growing[u8](256)
 	open_needs  int
-	next_need   int
+	next_need   int // каталоги, ссылки и .git идут по порядку, отсюда
+	late        []int = growing[int](64) // остальные файлы — после них и с конца: там самое свежее
 	dels        []int = growing[int](64)
+	git_dels    []int = growing[int](64)
 	gone        map[u64]u32
-	asked       int
+	asked       []int = growing[int](batch) // запрошенное, на что ответ ещё не кончился
 	asked_bytes i64
 	temp        Temp
 	ready       []Temp = growing[Temp](batch)
 	ready_bytes i64
+	ready_at    i64  // с какого времени ready ждёт
 	pushed_in   bool // пришло без запроса, большой файл впереди него не задержит
 	partial     Partial
 	scratch     []u8  = []u8{len: block}
@@ -85,6 +94,10 @@ fn gone_key(size u64, mtime i64) u64 {
 @[inline]
 fn (a &App) need(n int) &Need {
 	return unsafe { &a.needs[n] }
+}
+
+fn (d &Need) can_wait() bool {
+	return d.m.kind == .file && !d.dead && !d.git
 }
 
 fn (a &App) need_target(n int) string {
@@ -207,6 +220,7 @@ fn (mut a App) receive(rec Rec, root u32) {
 	need := Need{
 		id:         id
 		dead:       dead
+		git:        a.in_git(id)
 		m:          rec.m
 		ver:        rec.ver
 		target:     a.targets.len
@@ -216,9 +230,10 @@ fn (mut a App) receive(rec Rec, root u32) {
 	if e.need > 0 {
 		at := int(e.need) - 1
 		mut old := a.need(at)
-		if old.st == .idle || old.st == .failed {
+		// В .git новое значение встаёт в конец: на старом месте ветка обогнала бы свои объекты.
+		if old.st in [.idle, .failed] && !need.git {
 			a.needs[at] = need
-			a.next_need = min(a.next_need, at)
+			a.queue(at)
 			return
 		}
 		old.st = .done
@@ -227,6 +242,15 @@ fn (mut a App) receive(rec Rec, root u32) {
 	a.needs << need
 	a.open_needs++
 	e.need = u32(a.needs.len)
+	a.queue(a.needs.len - 1)
+}
+
+fn (mut a App) queue(n int) {
+	if a.need(n).can_wait() {
+		a.late << n
+	} else {
+		a.next_need = min(a.next_need, n)
+	}
 }
 
 fn (mut a App) finish(n int) {
@@ -246,7 +270,7 @@ fn (mut a App) retry_failed() {
 	for i, mut n in a.needs {
 		if n.st == .failed {
 			n.st = .idle
-			a.next_need = min(a.next_need, i)
+			a.queue(i)
 		}
 	}
 }
@@ -287,8 +311,10 @@ fn (mut a App) reset_needs(keep bool) {
 	}
 	a.clear_needs()
 	a.ready.clear()
+	a.late.clear()
 	a.dels.clear()
-	a.asked = 0
+	a.git_dels.clear()
+	a.asked.clear()
 	a.asked_bytes = 0
 	a.ready_bytes = 0
 	a.drop_dir()
@@ -635,7 +661,7 @@ fn (mut a App) ask(n int) {
 	}
 	a.end_frame(at)
 	d.st = .asked
-	a.asked++
+	a.asked << n
 	a.asked_bytes += i64(d.m.size)
 }
 
@@ -714,7 +740,7 @@ fn (mut a App) drop_temp() {
 
 fn (mut a App) on_end(n int, ok bool) i64 {
 	mut d := a.need(n)
-	a.asked--
+	a.asked.delete(a.asked.index(n))
 	a.asked_bytes -= i64(d.m.size)
 	if d.st != .asked || !ok {
 		a.drop_temp()
@@ -758,6 +784,9 @@ fn (mut a App) arrived(n int) i64 {
 		sys_start_write(a.temp.fd)
 	}
 	d.st = .ready
+	if a.ready.len == 0 {
+		a.ready_at = sys_mono()
+	}
 	a.ready_bytes += i64(d.m.size)
 	a.ready << a.temp
 	a.temp = Temp{}
@@ -818,31 +847,29 @@ fn (mut a App) on_content(id u32, ver [2]u32, bytes string) {
 }
 
 // Содержимое id обещано запросу, который ещё ждёт ответа.
-fn (a &App) used(id u32, first int) bool {
-	for i in first .. a.next_need {
-		if a.need(i).st == .asked && a.need(i).src == id {
-			return true
-		}
-	}
-	return false
+fn (a &App) used(id u32) bool {
+	return a.asked.any(a.need(it).st == .asked && a.need(it).src == id)
 }
 
-// Ставит принятое на место; внутри git — только то, перед чем уже ничего не ждут.
+// Ставит принятое на место; внутри git — только то, перед чем в .git уже ничего не ждут.
 fn (mut a App) commit() {
 	if a.ready.len == 0 {
 		return
 	}
 	a.pushed_in = false
-	mut first := 0
-	for first < a.needs.len && (a.need(first).dead || a.need(first).st !in [.idle, .asked, .broken]) {
-		first++
+	// Первое, чего ещё ждёт .git.
+	mut first := a.next_need
+	for n in a.asked {
+		if a.need(n).git && a.need(n).st != .done {
+			first = min(first, n)
+		}
 	}
 	mut now := growing[Temp](a.ready.len)
 	mut rest := 0
 	a.ready_bytes = 0
+	a.ready_at = sys_mono()
 	for t in a.ready {
-		id := a.need(t.need).id
-		if !a.used(id, first) && (t.need < first || !a.in_git(id)) {
+		if !a.used(a.need(t.need).id) && (t.need < first || !a.need(t.need).git) {
 			now << t
 		} else {
 			a.ready[rest] = t
@@ -860,7 +887,7 @@ fn (mut a App) commit() {
 		}
 	}
 	// После fsync btrfs хранит и новое имя, после syncfs — нет: ветка git обогнала бы уже поставленные объекты.
-	git := now.any(a.in_git(a.need(it.need).id))
+	git := now.any(a.need(it.need).git)
 	mut synced := []i64{len: now.len}
 	together := !git && now.len > 2 && now.len < together_most && sys_fsync_all(fds, mut synced)
 	all := !together && (git || now.len >= syncfs_from) && sys_syncfs(now[0].fd) == 0
@@ -947,18 +974,48 @@ fn (mut a App) delete(n int) i64 {
 	return a.landed(n)
 }
 
+fn (mut a App) delete_all(mut dels []int) {
+	// Дети идут после родителей, удалять надо наоборот.
+	for dels.len > 0 {
+		n := dels.pop()
+		if a.need(n).st != .idle {
+			continue
+		}
+		r := a.delete(n)
+		if r < 0 {
+			a.fail(n, r)
+		}
+	}
+}
+
 fn (mut a App) pull() {
 	if !a.peer.has_synced {
 		return
 	}
-	for a.next_need < a.needs.len && a.asked < batch && a.asked_bytes < 64 << 20 {
-		n := a.next_need
-		a.next_need++
+	for a.asked.len < batch {
+		mut n := a.next_need
+		if n < a.needs.len {
+			if a.asked_bytes >= ahead {
+				break
+			}
+			a.next_need++
+			if a.need(n).can_wait() {
+				continue
+			}
+		} else if a.asked_bytes < ahead_late && a.late.len > 0 {
+			n = a.late.pop()
+		} else {
+			break
+		}
 		if a.need(n).st != .idle {
 			continue
 		}
 		if a.need(n).dead {
-			a.dels << n
+			if a.need(n).git {
+				a.git_dels << n
+			} else {
+				a.dels << n
+			}
 			continue
 		}
 		r := a.start(n)
@@ -966,22 +1023,18 @@ fn (mut a App) pull() {
 			a.fail(n, r)
 		}
 	}
-	if a.asked == 0 || a.pushed_in || a.ready.len >= batch || a.ready_bytes > 64 << 20 {
+	waited := a.ready.len > 0 && sys_mono() >= a.ready_at + commit_every
+	if a.asked.len == 0 || a.pushed_in || a.ready.len >= batch || a.ready_bytes > 64 << 20 || waited {
 		a.commit()
 	}
-	if a.asked == 0 && a.next_need == a.needs.len {
+	// Удалять — только когда с удаляемых всё скопировано.
+	in_order := a.next_need == a.needs.len
+	if in_order && !a.asked.any(a.need(it).git) && !a.ready.any(a.need(it.need).git) {
+		a.delete_all(mut a.git_dels)
+	}
+	if a.asked.len == 0 && in_order && a.late.len == 0 {
 		a.drop_partial()
-		// Дети идут после родителей, удалять надо наоборот; и только когда с удаляемых всё скопировано.
-		for a.dels.len > 0 {
-			n := a.dels.pop()
-			if a.need(n).st != .idle {
-				continue
-			}
-			r := a.delete(n)
-			if r < 0 {
-				a.fail(n, r)
-			}
-		}
+		a.delete_all(mut a.dels)
 		if a.open_needs == 0 {
 			if a.needs.len > 0 {
 				a.clear_needs()

@@ -243,13 +243,13 @@ fn message(kind: Kind, c: *sys.Cursor) Fail!void {
         },
         .data => {
             const head = try c.take(Data);
-            if (head.token >= pull.needs.items.len) return error.Torn;
+            if (!pull.isAsked(head.token)) return error.Torn;
             pull.onData(head.token, head.off, c.left);
         },
         .end => {
             const head = try c.take(End);
-            if (head.token >= pull.needs.items.len) return error.Torn;
-            try pull.onEnd(head.token, head.ok == 1);
+            if (!pull.isAsked(head.token)) return error.Torn;
+            pull.onEnd(head.token, head.ok == 1);
         },
         _ => return error.Torn,
     }

@@ -611,6 +611,8 @@ struc Need
     .src resq 1    ; откуда взять совпавшие блоки: старая копия или файл, который пир переименовал
     .src_m resb Meta_size ; с которой сняты хеши: только такая копия совпадёт с ответом
     .err resq 1
+    .git resb 1    ; внутри .git
+    resb 7
 endstruc
 %macro need 2
     imul %1, %2, Need_size

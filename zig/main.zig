@@ -360,6 +360,7 @@ fn run(ctl: sys.Fd) !noreturn {
         if (peer.fd < 0) due = @min(due, next_dial);
         if (listener < 0) due = @min(due, next_bind);
         if (config_due) |t| due = @min(due, t);
+        if (pull.nextCommit()) |t| due = @min(due, t);
         const calm = now >= next_events;
         if (!calm) due = @min(due, next_events);
         // Буфер ушёл весь, а слать ещё есть что: сокет об этом не разбудит.

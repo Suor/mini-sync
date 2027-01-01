@@ -285,6 +285,7 @@ static _Noreturn void run(int ctl) {
         if (peer.fd < 0) due = min(due, next_dial);
         if (listener < 0) due = min(due, next_bind);
         if (config_due >= 0) due = min(due, config_due);
+        if (next_commit() >= 0) due = min(due, next_commit());
         bool calm = now >= next_events;
         if (!calm) due = min(due, next_events);
         // Буфер ушёл весь, а слать ещё есть что: сокет об этом не разбудит.

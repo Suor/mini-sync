@@ -11,6 +11,12 @@ BATCH_MOST equ 4 * BATCH
 FILES_FOR_MOST equ 4 * BATCH_MOST
 RLIMIT_NOFILE equ 7
 
+; Сколько просить вперёд: .git и очередь остального. Второе меньше: свежая правка ждёт всё, что уже в пути.
+AHEAD equ 64 << 20
+AHEAD_LATE equ 8 << 20
+; Дольше принятое не лежит под временным именем, даже если пачка не набралась, мс.
+COMMIT_EVERY equ 250
+
 SKIP equ 0
 ADOPT equ 1
 TAKE equ 2
@@ -37,16 +43,19 @@ temp_text: resb 48
 needs: resq 1
 nneeds: resq 1
 open_needs: resq 1
-next_need: resq 1
-dels: resq 1
-ndels: resq 1
+next_need: resq 1               ; каталоги, ссылки и .git идут по порядку, отсюда
+late: resb Buf_size             ; остальные файлы — после них и с конца: там самое свежее
+dels: resb Buf_size
+git_dels: resb Buf_size
 gone: resq 1                    ; удалённые пиром файлы по размеру и mtime
 ngone: resq 1
 gone_slots: resq 1
 targets: resb Buf_size
-asked: resq 1
+nasked: resq 1
+asked: resd BATCH_MOST          ; запрошенное, на что ответ ещё не кончился
 asked_bytes: resq 1
 ready_bytes: resq 1
+ready_at: resq 1                ; с какого времени ready ждёт
 nready: resq 1
 ready: resb 2 * BATCH_MOST * Temp_size
 rest: resb 2 * BATCH_MOST * Temp_size
@@ -58,7 +67,6 @@ section .text
 
 init_pull:
     reserve_for needs, 1 << 34
-    reserve_for dels, 1 << 32
     ret
 
 allow_more_files:
@@ -326,7 +334,7 @@ proc gone_add, rbx, r12, r13, r14
 endproc
 
 ; receive(Rec, номер папки)
-proc receive, rbx, r12, r13, r14
+proc receive, rbx, r12, r13, r14, r15
     mov rbx, rdi
     mov r13, rsi
     invoke fits, [rbx + Rec.path], [rbx + Rec.path_len]
@@ -405,14 +413,20 @@ proc receive, rbx, r12, r13, r14
     je .old
     invoke gone_add, r12
 .old:
+    invoke in_git, r12
+    mov r15d, eax               ; r15 — внутри ли .git
     mov eax, [r13 + Entry.need]
     dec rax
     js .new
     need rdi, rax
+    ; В .git новое значение встаёт в конец: на старом месте ветка обогнала бы свои объекты.
+    test r15d, r15d
+    jnz .outdated
     cmp byte [rdi + Need.st], IDLE
-    je .replace
+    je .write
     cmp byte [rdi + Need.st], FAILED
-    je .replace
+    je .write
+.outdated:
     mov byte [rdi + Need.st], DONE
     dec qword [open_needs]
 .new:
@@ -422,16 +436,12 @@ proc receive, rbx, r12, r13, r14
     mov [nneeds], rax
     mov [r13 + Entry.need], eax
     inc qword [open_needs]
-    jmp .write
-.replace:
-    cmp rax, [next_need]
-    jae .write
-    mov [next_need], rax
 .write:
     mov r13, rdi
     invoke fill, r13, 0, Need_size
     mov [r13 + Need.id], r12d
     mov [r13 + Need.dead], r14b
+    mov [r13 + Need.git], r15b
     invoke copy, &r13 + Need.m, &rbx + Rec.m, Meta_size
     mov rax, [rbx + Rec.ver]
     mov [r13 + Need.ver], rax
@@ -442,10 +452,46 @@ proc receive, rbx, r12, r13, r14
     mov eax, NIL
     mov [r13 + Need.src], rax
     invoke put, &targets, [rbx + Rec.target], rdx
+    invoke queue, r13
     return
 endproc
 
 ; ---- Список нужного ----
+
+; can_wait(Need) → ZF: обычный файл не из .git, порядок ему не важен. Ничего не портит.
+can_wait:
+    cmp byte [rdi + Need.dead], 0
+    jne .done
+    cmp byte [rdi + Need.git], 0
+    jne .done
+    cmp byte [rdi + Need.m + Meta.kind], K_FILE
+.done:
+    ret
+
+; queue(Need)
+queue:
+    call need_index
+    call can_wait
+    jne .in_order
+    invoke put32, &late, rax
+    ret
+.in_order:
+    cmp rax, [next_need]
+    jae .done
+    mov [next_need], rax
+.done:
+    ret
+
+; take_last(Buf с номерами) → последний номер или меньше нуля, если пусто
+take_last:
+    mov rax, [rdi + Buf.len]
+    sub rax, 4
+    js .done
+    mov [rdi + Buf.len], rax
+    add rax, [rdi + Buf.p]
+    mov eax, [rax]
+.done:
+    ret
 
 ; finish(Need)
 finish:
@@ -462,31 +508,29 @@ fail:
     mov [rdi + Need.err], rsi
     ret
 
-retry_failed:
-    xor ecx, ecx
-    mov rdx, [needs]
+proc retry_failed, rbx, r12
+    mov rbx, [needs]
+    mov r12, [nneeds]
 .next:
-    cmp rcx, [nneeds]
-    jae .done
-    cmp byte [rdx + Need.st], FAILED
+    dec r12
+    js .done
+    cmp byte [rbx + Need.st], FAILED
     jne .step
-    mov byte [rdx + Need.st], IDLE
-    cmp rcx, [next_need]
-    jae .step
-    mov [next_need], rcx
+    mov byte [rbx + Need.st], IDLE
+    invoke queue, rbx
 .step:
-    add rdx, Need_size
-    inc rcx
+    add rbx, Need_size
     jmp .next
 .done:
-    ret
+    return
+endproc
 
 clear_needs:
     imul rsi, [nneeds], Need_size
     invoke release, [needs]
-    mov rsi, [nneeds]
-    shl rsi, 2
-    invoke release, [dels]
+    invoke clear, &late
+    invoke clear, &dels
+    invoke clear, &git_dels
     invoke clear, &targets
     mov rsi, [gone_slots]
     shl rsi, 2
@@ -624,8 +668,7 @@ proc reset_needs, rbx
     call clear_needs
     xor eax, eax
     mov [nready], rax
-    mov [ndels], rax
-    mov [asked], rax
+    mov [nasked], rax
     mov [asked_bytes], rax
     mov [ready_bytes], rax
     call drop_dir
@@ -1171,7 +1214,10 @@ proc ask, rbx, r12, r13, r14, r15
 .end:
     invoke end_frame, r15
     mov byte [rbx + Need.st], ASKED
-    inc qword [asked]
+    invoke need_index, rbx
+    mov rcx, [nasked]
+    mov [asked + rcx * 4], eax
+    inc qword [nasked]
     mov rax, [rbx + Need.m + Meta.size]
     add [asked_bytes], rax
     return
@@ -1354,6 +1400,22 @@ proc make_temp, rbx, r12, r13, r14
     ret
 endproc
 
+; asked_place(номер в needs) → его место в asked или -1. Портит ещё только rcx.
+asked_place:
+    xor eax, eax
+    mov rcx, [nasked]
+.next:
+    cmp rax, rcx
+    jae .none
+    cmp [asked + rax * 4], edi
+    je .done
+    inc rax
+    jmp .next
+.none:
+    mov rax, -1
+.done:
+    ret
+
 ; on_data(номер в needs, место в файле, байты, сколько)
 proc on_data, rbx, r12, r13, r14
     need rbx, rdi
@@ -1411,6 +1473,11 @@ proc arrived, rbx
     sys sync_file_range, dword [temp + Temp.fd], 0, 0, SYNC_FILE_RANGE_WRITE
 .ready:
     mov byte [rbx + Need.st], READY
+    cmp qword [nready], 0
+    jne .add
+    call mono_ms
+    mov [ready_at], rax
+.add:
     mov rcx, [nready]
     mov rax, [temp]
     mov [ready + rcx * Temp_size], rax
@@ -1462,7 +1529,11 @@ endproc
 ; on_end(номер в needs, цел ли файл у пира)
 proc on_end, rbx
     need rbx, rdi
-    dec qword [asked]
+    call asked_place
+    dec qword [nasked]
+    mov rcx, [nasked]
+    mov ecx, [asked + rcx * 4]
+    mov [asked + rax * 4], ecx
     mov rax, [rbx + Need.m + Meta.size]
     sub [asked_bytes], rax
     cmp byte [rbx + Need.st], BROKEN
@@ -1573,21 +1644,19 @@ endproc
 
 ; ---- Запись пачками ----
 
-; used(номер, с какого места в needs) → обещано ли его содержимое запросу, который ещё ждёт ответа
+; used(номер) → обещано ли его содержимое запросу, который ещё ждёт ответа
 used:
-    need rcx, rsi
+    xor edx, edx
 .next:
-    cmp rsi, [next_need]
+    cmp rdx, [nasked]
     jae .no
+    mov ecx, [asked + rdx * 4]
+    inc rdx
+    need rcx, rcx
     cmp byte [rcx + Need.st], ASKED
-    jne .step
+    jne .next
     cmp [rcx + Need.src], rdi
-    je .yes
-.step:
-    add rcx, Need_size
-    inc rsi
-    jmp .next
-.yes:
+    jne .next
     mov eax, 1
     ret
 .no:
@@ -1705,29 +1774,27 @@ proc sync_together, rbx, r12, r13, r14, r15
     return
 endproc
 
-; Ставит принятое на место; внутри git — только то, перед чем уже ничего не ждут.
+; Ставит принятое на место; внутри git — только то, перед чем в .git уже ничего не ждут.
 proc commit, rbx, r12, r13, r14, r15
     cmp qword [nready], 0
     je .done
     mov byte [pushed], 0
-    ; r12 — первое в needs, чего ещё ждут
-    xor r12d, r12d
-    mov rcx, [needs]
-.settled:
-    cmp r12, [nneeds]
+    mov r12, [next_need]        ; r12 — первое в needs, чего ещё ждёт .git
+    xor ecx, ecx
+.asked:
+    cmp rcx, [nasked]
     jae .sort
-    cmp byte [rcx + Need.dead], 0
-    jne .past
-    cmp byte [rcx + Need.st], READY
-    je .past
-    cmp byte [rcx + Need.st], FAILED
-    je .past
-    cmp byte [rcx + Need.st], DONE
-    jne .sort
-.past:
-    add rcx, Need_size
-    inc r12
-    jmp .settled
+    mov eax, [asked + rcx * 4]
+    inc rcx
+    cmp rax, r12
+    jae .asked
+    need rdx, rax
+    cmp byte [rdx + Need.git], 0
+    je .asked
+    cmp byte [rdx + Need.st], DONE
+    je .asked
+    mov r12, rax
+    jmp .asked
 
 .sort:
     xor ebx, ebx
@@ -1740,19 +1807,16 @@ proc commit, rbx, r12, r13, r14, r15
     jae .sync
     mov eax, [ready + rbx * Temp_size + Temp.need]
     need r15, rax
-    invoke used, dword [r15 + Need.id], r12
+    invoke used, dword [r15 + Need.id]
     test eax, eax
     jnz .later
     mov eax, [ready + rbx * Temp_size + Temp.need]
     cmp rax, r12
     jb .now
-    mov edi, [r15 + Need.id]
-    call in_git
-    test eax, eax
-    jnz .later
+    cmp byte [r15 + Need.git], 0
+    jne .later
 .now:
-    mov edi, [r15 + Need.id]
-    call in_git
+    mov al, [r15 + Need.git]
     or [git_too], al
     mov rax, [ready + rbx * Temp_size]
     mov [ready + r13 * Temp_size], rax
@@ -1770,6 +1834,8 @@ proc commit, rbx, r12, r13, r14, r15
 
     ; Без fsync после сбоя питания пустышка выглядела бы свежей правкой и уехала бы пиру.
 .sync:
+    call mono_ms
+    mov [ready_at], rax
     lea rdx, [r13 * 8]
     invoke fill, &synced, 0, rdx
     ; После fsync btrfs хранит и новое имя, после syncfs — нет: ветка git обогнала бы уже поставленные объекты.
@@ -1929,11 +1995,62 @@ proc delete_need, rbx, r12, r13
     return
 endproc
 
+; delete_all(Buf с номерами)
+proc delete_all, rbx, r12
+    mov r12, rdi
+    ; Дети идут после родителей, удалять надо наоборот.
+.next:
+    invoke take_last, r12
+    test rax, rax
+    js .done
+    need rbx, rax
+    cmp byte [rbx + Need.st], IDLE
+    jne .next
+    invoke delete_need, rbx
+    test rax, rax
+    jns .next
+    invoke fail, rbx, rax
+    jmp .next
+.done:
+    return
+endproc
+
+; git_waits → ждёт ли что-нибудь из .git ответа или записи
+git_waits:
+    xor ecx, ecx
+.asked:
+    cmp rcx, [nasked]
+    jae .all_asked
+    mov eax, [asked + rcx * 4]
+    inc rcx
+    need rax, rax
+    cmp byte [rax + Need.git], 0
+    je .asked
+    jmp .yes
+.all_asked:
+    xor ecx, ecx
+.ready:
+    cmp rcx, [nready]
+    jae .no
+    mov eax, [ready + rcx * Temp_size + Temp.need]
+    inc rcx
+    need rax, rax
+    cmp byte [rax + Need.git], 0
+    je .ready
+.yes:
+    mov eax, 1
+    ret
+.no:
+    xor eax, eax
+    ret
+
 rest_pull:
     cmp qword [nneeds], 0
     jne .done
     invoke give_back, [needs]
-    invoke give_back, [dels]
+    invoke give_back, [late + Buf.p]
+    invoke give_back, [dels + Buf.p]
+    invoke give_back, [git_dels + Buf.p]
     invoke give_back, [targets + Buf.p]
 .done:
     ret
@@ -1941,24 +2058,36 @@ rest_pull:
 ; pull_all → 1, когда не осталось ничего; доводит принятое до диска
 proc pull_all, rbx
 .next:
+    mov rcx, [batch]
+    cmp [nasked], rcx
+    jae .started
     mov rax, [next_need]
     cmp rax, [nneeds]
-    jae .started
-    mov rcx, [batch]
-    cmp [asked], rcx
-    jae .started
-    cmp qword [asked_bytes], 64 << 20
+    jae .late
+    cmp qword [asked_bytes], AHEAD
     jae .started
     inc qword [next_need]
     need rbx, rax
+    invoke can_wait, rbx
+    je .next
+    jmp .take
+.late:
+    cmp qword [asked_bytes], AHEAD_LATE
+    jae .started
+    invoke take_last, &late
+    test rax, rax
+    js .started
+    need rbx, rax
+.take:
     cmp byte [rbx + Need.st], IDLE
     jne .next
     cmp byte [rbx + Need.dead], 0
     je .start
-    mov rcx, [dels]
-    mov rdx, [ndels]
-    mov [rcx + rdx * 4], eax
-    inc qword [ndels]
+    lea rdi, [dels]
+    lea rcx, [git_dels]
+    cmp byte [rbx + Need.git], 0
+    cmovne rdi, rcx
+    invoke put32, rdi, rax
     jmp .next
 .start:
     invoke start_need, rbx
@@ -1968,7 +2097,7 @@ proc pull_all, rbx
     jmp .next
 
 .started:
-    cmp qword [asked], 0
+    cmp qword [nasked], 0
     je .commit
     cmp byte [pushed], 0
     jne .commit
@@ -1976,33 +2105,33 @@ proc pull_all, rbx
     cmp [nready], rcx
     jae .commit
     cmp qword [ready_bytes], 64 << 20
-    jbe .waiting
+    ja .commit
+    cmp qword [nready], 0
+    je .waiting
+    call mono_ms
+    sub rax, [ready_at]
+    cmp rax, COMMIT_EVERY
+    jl .waiting
 .commit:
     call commit
 .waiting:
-    cmp qword [asked], 0
-    jne .no
+    ; Удалять — только когда с удаляемых всё скопировано.
     mov rax, [next_need]
     cmp rax, [nneeds]
     jb .no
+    cmp qword [git_dels + Buf.len], 0
+    je .others
+    call git_waits
+    test eax, eax
+    jnz .others
+    invoke delete_all, &git_dels
+.others:
+    cmp qword [nasked], 0
+    jne .no
+    cmp qword [late + Buf.len], 0
+    jne .no
     call drop_partial
-    ; Дети идут после родителей, удалять надо наоборот; и только когда с удаляемых всё скопировано.
-.delete:
-    mov rax, [ndels]
-    dec rax
-    js .deleted
-    mov [ndels], rax
-    mov rcx, [dels]
-    mov eax, [rcx + rax * 4]
-    need rbx, rax
-    cmp byte [rbx + Need.st], IDLE
-    jne .delete
-    invoke delete_need, rbx
-    test rax, rax
-    jns .delete
-    invoke fail, rbx, rax
-    jmp .delete
-.deleted:
+    invoke delete_all, &dels
     xor eax, eax
     cmp qword [open_needs], 0
     sete al

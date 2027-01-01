@@ -228,7 +228,7 @@ enum {
 };
 typedef struct {
     u32 id;
-    bool dead;
+    bool dead, git;
     u8 st;
     Meta m;
     u32 ver[2];
@@ -251,6 +251,8 @@ void rest_pull(void);
 i64 open_same(u32 id);
 void on_data(u32 n, i64 off, const u8 *p, size_t len);
 void on_end(u32 n, bool ok);
+bool is_asked(u32 n);
+i64 next_commit(void);
 void on_content(u32 id, u32 v0, u32 v1, const u8 *p, size_t len);
 
 // ---- net.c ----

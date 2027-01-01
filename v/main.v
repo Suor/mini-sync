@@ -347,7 +347,9 @@ fn (mut a App) rest() {
 	give_back(mut a.quick)
 	give_back(mut a.subs)
 	give_back(mut a.needs)
+	give_back(mut a.late)
 	give_back(mut a.dels)
+	give_back(mut a.git_dels)
 	give_back(mut a.j.buf)
 	sys_trim()
 }
@@ -432,6 +434,9 @@ fn (mut a App) run(ctl int) {
 		}
 		if a.peer.fd < 0 {
 			due = min(due, dial)
+		}
+		if a.ready.len > 0 && a.peer.has_synced {
+			due = min(due, a.ready_at + commit_every)
 		}
 		if listener < 0 {
 			due = min(due, next_bind)

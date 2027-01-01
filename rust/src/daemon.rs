@@ -23,6 +23,11 @@ const CHUNK: usize = 256 << 10;
 const OUT_HIGH: usize = 256 << 10;
 /// Файлов в одной пачке записи; каждый держит дескриптор, а их обычно не больше 1024.
 const BATCH: usize = 512;
+/// Сколько просить вперёд: `.git` и очередь остального. Второе меньше: свежая правка ждёт всё, что уже в пути.
+const AHEAD: u64 = 64 << 20;
+const AHEAD_LATE: u64 = 8 << 20;
+/// Дольше принятое не лежит под временным именем, даже если пачка не набралась.
+const COMMIT_EVERY: Duration = Duration::from_millis(250);
 /// С какого размера пачки один syncfs выгоднее отдельных fsync: на btrfs они не складываются.
 const SYNCFS_FROM: usize = 32;
 /// Одновременные fsync складываются, и syncfs обгоняет их позже.
@@ -70,6 +75,7 @@ enum St {
 struct Need {
     id: u32,
     dead: bool,
+    git: bool,
     m: Meta,
     ver: [u32; 2],
     target: Vec<u8>,
@@ -80,6 +86,12 @@ struct Need {
     src: Option<(u32, Meta)>,
     /// Блоки берутся из `partial`.
     resume: bool,
+}
+
+impl Need {
+    fn can_wait(&self) -> bool {
+        self.m.kind == FILE && !self.dead && !self.git
+    }
 }
 
 enum Plan {
@@ -207,15 +219,22 @@ pub struct Daemon {
     peer: Option<Peer>,
     needs: Vec<Need>,
     open: usize,
+    /// Каталоги, ссылки и .git идут по порядку, отсюда.
     next: usize,
+    /// Остальные файлы — после них и с конца: там самое свежее.
+    late: Vec<usize>,
     dels: Vec<usize>,
+    git_dels: Vec<usize>,
     gone: HashMap<(u64, i64), u32>,
-    asked: usize,
+    /// Запрошенное, на что ответ ещё не кончился.
+    asked: Vec<usize>,
     asked_bytes: u64,
     temp: Option<Temp>,
     partial: Option<Partial>,
     ready: Vec<Temp>,
     ready_bytes: u64,
+    /// С какого времени `ready` ждёт.
+    ready_at: Instant,
     /// Пришло без запроса, большой файл впереди него не задержит.
     pushed: bool,
     dir_cache: Option<(u32, Rc<Fd>)>,
@@ -310,14 +329,17 @@ impl Daemon {
             needs: vec![],
             open: 0,
             next: 0,
+            late: vec![],
             dels: vec![],
+            git_dels: vec![],
             gone: HashMap::new(),
-            asked: 0,
+            asked: vec![],
             asked_bytes: 0,
             temp: None,
             partial: None,
             ready: vec![],
             ready_bytes: 0,
+            ready_at: Instant::now(),
             pushed: false,
             dir_cache: None,
         })
@@ -865,13 +887,15 @@ impl Daemon {
         if dead && e.kind == FILE && e.size > 0 {
             self.gone.insert((e.size, e.mtime), id);
         }
-        let need = Need { id, dead, m: rec.meta(), ver: rec.ver, target: rec.target, st: St::Idle, err: String::new(), src: None, resume: false };
+        let git = self.in_git(id);
+        let need = Need { id, dead, git, m: rec.meta(), ver: rec.ver, target: rec.target, st: St::Idle, err: String::new(), src: None, resume: false };
         if e.need > 0 {
-            let old = &mut self.needs[e.need as usize - 1];
-            if matches!(old.st, St::Idle | St::Failed) {
+            let n = e.need as usize - 1;
+            let old = &mut self.needs[n];
+            // В .git новое значение встаёт в конец: на старом месте ветка обогнала бы свои объекты.
+            if matches!(old.st, St::Idle | St::Failed) && !git {
                 *old = need;
-                self.next = self.next.min(e.need as usize - 1);
-                return;
+                return self.queue(n);
             }
             old.st = St::Done;
             self.open -= 1;
@@ -879,6 +903,15 @@ impl Daemon {
         self.needs.push(need);
         self.open += 1;
         self.ix.e[id as usize].need = self.needs.len() as u32;
+        self.queue(self.needs.len() - 1);
+    }
+
+    fn queue(&mut self, n: usize) {
+        if self.needs[n].can_wait() {
+            self.late.push(n);
+        } else {
+            self.next = self.next.min(n);
+        }
     }
 
     fn finish(&mut self, n: usize) {
@@ -893,10 +926,10 @@ impl Daemon {
     }
 
     fn retry_failed(&mut self) {
-        for (i, n) in self.needs.iter_mut().enumerate() {
-            if n.st == St::Failed {
-                n.st = St::Idle;
-                self.next = self.next.min(i);
+        for n in 0..self.needs.len() {
+            if self.needs[n].st == St::Failed {
+                self.needs[n].st = St::Idle;
+                self.queue(n);
             }
         }
     }
@@ -911,29 +944,45 @@ impl Daemon {
 
     fn pull(&mut self) {
         let Some(seq) = self.peer.as_ref().and_then(|p| p.synced) else { return };
-        while self.next < self.needs.len() && self.asked < BATCH && self.asked_bytes < 64 << 20 {
-            let n = self.next;
-            self.next += 1;
+        while self.asked.len() < BATCH {
+            let n = if self.next < self.needs.len() {
+                if self.asked_bytes >= AHEAD {
+                    break;
+                }
+                self.next += 1;
+                if self.needs[self.next - 1].can_wait() {
+                    continue;
+                }
+                self.next - 1
+            } else if self.asked_bytes < AHEAD_LATE && let Some(n) = self.late.pop() {
+                n
+            } else {
+                break;
+            };
             if self.needs[n].st != St::Idle {
                 continue;
             }
             if self.needs[n].dead {
-                self.dels.push(n);
+                if self.needs[n].git { &mut self.git_dels } else { &mut self.dels }.push(n);
             } else if let Err(e) = self.start(n) {
                 self.fail(n, e);
             }
         }
-        if self.asked == 0 || self.pushed || self.ready.len() >= BATCH || self.ready_bytes > 64 << 20 {
+        if self.asked.is_empty() || self.pushed || self.ready.len() >= BATCH || self.ready_bytes > 64 << 20
+            || !self.ready.is_empty() && self.ready_at.elapsed() >= COMMIT_EVERY
+        {
             self.commit();
         }
-        if self.asked == 0 && self.next == self.needs.len() {
+        // Удалять — только когда с удаляемых всё скопировано.
+        let in_order = self.next == self.needs.len();
+        if in_order && !self.git_dels.is_empty() && !self.asked.iter().chain(self.ready.iter().map(|t| &t.need)).any(|&n| self.needs[n].git) {
+            let dels = std::mem::take(&mut self.git_dels);
+            self.delete_all(dels);
+        }
+        if self.asked.is_empty() && in_order && self.late.is_empty() {
             self.drop_partial();
-            // Дети идут после родителей, удалять надо наоборот; и только когда с удаляемых всё скопировано.
-            while let Some(n) = self.dels.pop() {
-                if self.needs[n].st == St::Idle && let Err(e) = self.delete(n) {
-                    self.fail(n, e);
-                }
-            }
+            let dels = std::mem::take(&mut self.dels);
+            self.delete_all(dels);
             if self.open == 0 {
                 self.needs = vec![];
                 self.next = 0;
@@ -1185,7 +1234,7 @@ impl Daemon {
             }
         });
         self.needs[n].st = St::Asked;
-        self.asked += 1;
+        self.asked.push(n);
         self.asked_bytes += m.size;
         Ok(())
     }
@@ -1268,7 +1317,7 @@ impl Daemon {
 
     fn end(&mut self, n: usize, ok: bool) -> Result<()> {
         let temp = self.temp.take();
-        self.asked -= 1;
+        self.asked.retain(|&a| a != n);
         self.asked_bytes -= self.needs[n].m.size;
         if self.needs[n].st != St::Asked || !ok {
             if let Some(t) = temp {
@@ -1308,6 +1357,9 @@ impl Daemon {
             write_out(&t);
         }
         self.needs[t.need].st = St::Ready;
+        if self.ready.is_empty() {
+            self.ready_at = Instant::now();
+        }
         self.ready_bytes += m.size;
         self.ready.push(t);
         Ok(())
@@ -1343,21 +1395,31 @@ impl Daemon {
         self.arrived(t)
     }
 
-    /// Ставит принятое на место; внутри git — только то, перед чем уже ничего не ждут.
+    fn delete_all(&mut self, dels: Vec<usize>) {
+        // Дети идут после родителей, удалять надо наоборот.
+        for n in dels.into_iter().rev() {
+            if self.needs[n].st == St::Idle && let Err(e) = self.delete(n) {
+                self.fail(n, e);
+            }
+        }
+    }
+
+    /// Ставит принятое на место; внутри git — только то, перед чем в .git уже ничего не ждут.
     fn commit(&mut self) {
         if self.ready.is_empty() {
             return;
         }
         self.pushed = false;
-        let waits = |n: &Need| !n.dead && matches!(n.st, St::Idle | St::Asked | St::Broken);
-        let first = self.needs.iter().position(waits).unwrap_or(self.needs.len());
+        let asked = self.asked.iter().map(|&n| (n, &self.needs[n]));
+        // Первое, чего ещё ждёт .git.
+        let first = asked.clone().filter(|(_, n)| n.git && n.st != St::Done).map(|(n, _)| n).min().unwrap_or(self.next).min(self.next);
         // Содержимое, обещанное запросам, которые ещё ждут ответа.
-        let asked = self.needs.get(first..self.next).into_iter().flatten().filter(|n| n.st == St::Asked);
-        let used: Vec<u32> = asked.filter_map(|n| n.src).map(|(s, _)| s).collect();
+        let used: Vec<u32> = asked.filter(|(_, n)| n.st == St::Asked).filter_map(|(_, n)| n.src).map(|(s, _)| s).collect();
         let (ready, rest) = std::mem::take(&mut self.ready).into_iter().partition(|t: &Temp| {
-            let id = self.needs[t.need].id;
-            !used.contains(&id) && (t.need < first || !self.in_git(id))
+            let need = &self.needs[t.need];
+            !used.contains(&need.id) && (t.need < first || !need.git)
         });
+        self.ready_at = Instant::now();
         let ready: Vec<Temp> = ready;
         self.ready = rest;
         if ready.is_empty() {
@@ -1372,7 +1434,7 @@ impl Daemon {
         }
         let fds: Vec<i32> = ready.iter().map(|t| t.file.0).collect();
         // После fsync btrfs хранит и новое имя, после syncfs — нет: ветка git обогнала бы уже поставленные объекты.
-        let git = ready.iter().any(|t| self.in_git(self.needs[t.need].id));
+        let git = ready.iter().any(|t| self.needs[t.need].git);
         let together = if !git && fds.len() > 2 && fds.len() < TOGETHER_MOST { sys::fsync_all(&fds) } else { None };
         let failed: Vec<Option<Error>> = together.unwrap_or_else(|| {
             let all = (git || ready.len() >= SYNCFS_FROM) && sys::check(unsafe { libc::syncfs(fds[0]) }).is_ok();
@@ -1436,8 +1498,11 @@ impl Daemon {
         for n in std::mem::take(&mut self.needs) {
             self.ix.e[n.id as usize].need = 0;
         }
-        (self.open, self.next, self.asked, self.asked_bytes, self.ready_bytes) = (0, 0, 0, 0, 0);
+        (self.open, self.next, self.asked_bytes, self.ready_bytes) = (0, 0, 0, 0);
+        self.late.clear();
+        self.asked.clear();
         self.dels.clear();
+        self.git_dels.clear();
         self.gone.clear();
         self.changed.clear();
         self.dir_cache = None;
@@ -1602,7 +1667,7 @@ impl Daemon {
             }
             DATA | END => {
                 let n = r.u32()? as usize;
-                if n >= self.needs.len() {
+                if !self.asked.contains(&n) {
                     return Err(Error::other("unrequested reply"));
                 }
                 let res = if kind == DATA { r.u64().and_then(|off| self.data(n, off, r.0)) } else { r.u8().and_then(|ok| self.end(n, ok == 1)) };
@@ -1835,6 +1900,9 @@ impl Daemon {
     /// Возвращает системе память, занятую под работу, которой сейчас нет.
     fn rest(&mut self) {
         self.needs.shrink_to_fit();
+        self.late.shrink_to_fit();
+        self.asked.shrink_to_fit();
+        self.git_dels.shrink_to_fit();
         self.dels.shrink_to_fit();
         self.dirty.shrink_to_fit();
         self.quick.shrink_to_fit();
@@ -1919,6 +1987,9 @@ impl Daemon {
             }
             if self.peer.is_none() {
                 due = due.min(dial);
+            }
+            if !self.ready.is_empty() && self.peer.as_ref().is_some_and(|p| p.synced.is_some()) {
+                due = due.min(self.ready_at + COMMIT_EVERY);
             }
             due = due.min(self.cfg_due.unwrap_or(due));
             let calm = now >= events;

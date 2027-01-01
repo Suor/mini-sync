@@ -206,7 +206,7 @@ fn Sync.message(mut s: Sync, body: [u8]) needs { Sys } fails { Err } {
         DATA => {
             let n = c.u32().to_u64()
             let off = c.u64().to_i64()
-            if c.bad || n >= s.needs.len() { fail Err { code: E_TORN } }
+            if c.bad || !s.asked.contains(n) { fail Err { code: E_TORN } }
             s.on_data(n, off, body[c.at..]) catch {
                 Err { code } => {
                     s.failed(n, code)
@@ -218,7 +218,7 @@ fn Sync.message(mut s: Sync, body: [u8]) needs { Sys } fails { Err } {
         END => {
             let n = c.u32().to_u64()
             let good = c.u8() == 1
-            if c.bad || n >= s.needs.len() { fail Err { code: E_TORN } }
+            if c.bad || !s.asked.contains(n) { fail Err { code: E_TORN } }
             s.on_end(n, good) catch {
                 Err { code } => {
                     s.failed(n, code)

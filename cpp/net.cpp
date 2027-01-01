@@ -72,6 +72,8 @@ public:
     bool incoming() const { return peer.incoming; }
     bool queued() const { return out.size() > out_head; }
     bool more_to_send() const { return serve_head < serves.size() || index_left(); }
+    // Когда ставить принятое, не дожидаясь пачки.
+    std::optional<i64> next_commit() const { return peer.synced ? pull.next_commit() : std::nullopt; }
     bool all_sent() const { return peer.synced && !index_left() && out.empty(); }
 
     static void tune(int fd) {

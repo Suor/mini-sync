@@ -551,12 +551,14 @@ section .text
     jne .torn
     xor eax, eax
     return
-; Возвращается, только если такой номер есть.
+; Возвращается, только если на такой номер ещё ждут ответа.
 .known:
     cmp byte [rbx + Cur.bad], 0
     jne .torn
-    cmp r13, [nneeds]
-    jae .torn
+    invoke asked_place, r13
+    test rax, rax
+    js .torn
+    mov rdi, rbx
     ret
 .wrong:
     mov rax, E_WRONG

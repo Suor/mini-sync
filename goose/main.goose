@@ -309,6 +309,7 @@ fn run(ctl: i32) {
         var due = min(min(tick, next_scan), cleanup);
         if first_event >= 0 { due = min(due, min(last_event + SETTLE, first_event + SETTLE_MAX)); }
         if peer.fd < 0 { due = min(due, dial); }
+        if ready.len > 0 && peer.has_synced { due = min(due, ready_at + COMMIT_EVERY); }
         if listener < 0 { due = min(due, next_bind); }
         if config_due >= 0 { due = min(due, config_due); }
         let calm = now >= next_events;

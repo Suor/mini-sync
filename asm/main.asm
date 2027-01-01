@@ -861,8 +861,16 @@ proc run
     by [%$next_bind]
 .due_config:
     cmp qword [%$config_due], 0
-    jl .due_events
+    jl .due_commit
     by [%$config_due]
+.due_commit:
+    cmp qword [nready], 0
+    je .due_events
+    cmp byte [peer + Peer.has_synced], 0
+    je .due_events
+    mov rdx, [ready_at]
+    add rdx, COMMIT_EVERY
+    by rdx
 .due_events:
     mov r13, [events]           ; r13 — следить ли за очередью inotify
     cmp rbx, [%$next_events]

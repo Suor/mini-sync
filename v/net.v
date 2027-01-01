@@ -283,11 +283,10 @@ fn (mut a App) message(kind u8, mut c Cur) i64 {
 			}
 		}
 		.data, .end {
-			token := c.u32()
-			if token >= u32(a.needs.len) {
+			n := int(c.u32())
+			if n !in a.asked {
 				return e_torn
 			}
-			n := int(token)
 			r := if msg == .data {
 				off := i64(c.u64())
 				a.on_data(n, off, c.get(c.left()))
