@@ -1,4 +1,5 @@
 """Случайные правки с двух сторон, пока процессы убивают: в конце всё совпадает и ничего своего не пропало."""
+import os
 import random
 import shutil
 import signal
@@ -18,7 +19,13 @@ def tmp_path():
         yield Path(d)
 
 
-def edit(r, top):
+def written(path, side):
+    # Часы у сторон общие: разные правки в один их такт иначе получат одно и то же время.
+    t = path.stat().st_mtime_ns
+    os.utime(path, ns=(t, t // 2 * 2 + (side == "b")))
+
+
+def edit(r, top, side):
     top.mkdir(exist_ok=True)
     files = sorted(p for p in top.glob("d*/*") if p.is_file() and not p.name.startswith(".mini-sync."))
     path = top / f"d{r.randrange(6)}" / f"f{r.randrange(40)}"
@@ -26,10 +33,13 @@ def edit(r, top):
     kind = "new" if len(files) < 5 else r.choices(["new", "patch", "delete", "rename", "rmtree", "chmod", "link"], [8, 4, 3, 2, 1, 1, 1])[0]
     if kind == "new":
         path.write_bytes(r.randbytes(r.choice(SIZES)))
+        written(path, side)
     elif kind == "patch":
-        with r.choice(files).open("r+b") as f:
+        path = r.choice(files)
+        with path.open("r+b") as f:
             f.seek(r.choice([0, 1000, 200_000]))
             f.write(r.randbytes(r.choice([1, 5000])))
+        written(path, side)
     elif kind == "delete":
         r.choice(files).unlink()
     elif kind == "rename":
@@ -54,12 +64,12 @@ def test_random_edits_survive_kills(pair, seed):
         who = r.choice("ab")
         node = sides[who]
         try:
-            edit(r, node.dir / r.choice([who, who, who, "both"]))
+            edit(r, node.dir / r.choice([who, who, who, "both"]), who)
         except FileNotFoundError:
             pass  # общее в этот миг убрала другая сторона
         if i % 40 == 39:
             node.stop(r.choice([signal.SIGKILL, signal.SIGTERM]))
-            edit(r, node.dir / who)
+            edit(r, node.dir / who, who)
             node.start()
         elif i % 100 == 50:
             pair.sync()
