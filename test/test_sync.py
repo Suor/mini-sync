@@ -1,12 +1,14 @@
 import os
+import re
 import shutil
 import signal
 import struct
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from conftest import until
+from conftest import BIN, Node, free_port, until
 
 SEC = 1_000_000_000
 
@@ -61,6 +63,28 @@ def test_recreated_dir_is_watched(pair):
         # Каталог уже сверен, дальше помогает только наблюдение.
         write(a / f"ui/sub/later{i}", b"x")
         pair.sync(lambda: (b / f"ui/sub/later{i}").exists())
+
+
+@pytest.mark.parametrize("kind", BIN)
+def test_dir_deleted_while_scanned(tmp_path, kind):
+    n = Node(kind, tmp_path / "a", "aaa", free_port(), "bbb", free_port())
+    write(n.dir / "keep", b"1")
+    n.start()
+
+    def churn():
+        for i in range(200):
+            for j in range(30):
+                (n.dir / f"d{i}/{j}").mkdir(parents=True)
+            shutil.rmtree(n.dir / f"d{i}")
+
+    with ThreadPoolExecutor(1) as pool:
+        done, seen = pool.submit(churn), set()
+        while not done.done():
+            n.ctl("rescan")
+            seen.add(re.sub(r"files=\d+ +", "", n.ctl("status").split("\n", 1)[1]))
+        done.result()
+    n.stop()
+    assert seen == {f"{'~/work':32} {'ok':10} need=0     errors=0\n"}
 
 
 def test_renamed_dir_is_watched(pair):

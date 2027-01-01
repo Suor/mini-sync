@@ -216,7 +216,8 @@ static int scan_dir(Folder *f, u32 id, int dir, size_t base, Gate up, bool full)
         if (sub < 0) continue;
         int e = scan_dir(f, s.id, sub, enter_path(base, name_of(s.id), ents[s.id].name_len), s.gate, full);
         close(sub);
-        if (e < 0) stop_folder(f, reason(e));
+        // Удалён посреди обхода: об этом скажет событие от родителя.
+        if (e < 0 && e != -ENOENT) stop_folder(f, reason(e));
     }
     // Порциями, пока они в кэше: иначе журнал всей папки копился бы в памяти.
     if (jbuf.len > 64 << 10) save();

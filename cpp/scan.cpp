@@ -349,7 +349,8 @@ private:
             const auto sub = open_at(dir, ix.name(s.id), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
             if (!sub) continue;
             enter(base, ix.name(s.id));
-            if (const auto r = scan_dir(s.id, *sub, path.len, s.gate, full); !r) f.stopped = reason(r.error());
+            // Удалён посреди обхода: об этом скажет событие от родителя.
+            if (const auto r = scan_dir(s.id, *sub, path.len, s.gate, full); !r && !is(r, ENOENT)) f.stopped = reason(r.error());
         }
         ix.save_portion();
         subs.cut(mark);

@@ -547,7 +547,10 @@ impl Daemon {
                 path.push(b'/');
             }
             path.extend(name.to_bytes());
-            if let Err(e) = self.scan_dir(f, c, &sub, path, gate, full) {
+            // Удалён посреди обхода: об этом скажет событие от родителя.
+            if let Err(e) = self.scan_dir(f, c, &sub, path, gate, full)
+                && !is(&e, libc::ENOENT)
+            {
                 self.folders[f].err = Some(format!("{}: {e}", String::from_utf8_lossy(path)));
             }
         }

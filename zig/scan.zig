@@ -214,7 +214,8 @@ fn scanDir(f: *Folder, id: u32, dir: sys.Fd, base: usize, up: Gate, full: bool) 
         const name = index.nameOf(s.id);
         const sub = sys.openAt(dir, name, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch continue;
         defer sys.close(sub);
-        scanDir(f, s.id, sub, enter(base, name).?.len, s.gate, full) catch |e| {
+        // Удалён посреди обхода: об этом скажет событие от родителя.
+        scanDir(f, s.id, sub, enter(base, name).?.len, s.gate, full) catch |e| if (e != error.NOENT) {
             f.stopped = sys.reason(e);
         };
     }

@@ -308,7 +308,8 @@ fn (mut a App) scan_dir(f int, id u32, dir int, up int, full bool) i64 {
 		enter_path(mut a.path, base, a.x.name_of(s.id))
 		e := a.scan_dir(f, s.id, int(sub), s.gate, full)
 		sys_close(int(sub))
-		if e < 0 {
+		// Удалён посреди обхода: об этом скажет событие от родителя.
+		if e < 0 && e != enoent {
 			a.stop_folder_with(f, e)
 		}
 	}

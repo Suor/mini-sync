@@ -254,7 +254,8 @@ recursive fn scan_dir(f: i64, id: u32, dir: i32, up: i64, full: bool) -> i64 {
         enter_path(base, name_of(s.id));
         let e = scan_dir(f, s.id, sub as! i32, s.gate, full);
         ms_close(sub as! i32);
-        if e < 0 { stop_folder_with(f, e); }
+        // Удалён посреди обхода: об этом скажет событие от родителя.
+        if e < 0 && e != ENOENT { stop_folder_with(f, e); }
     }
     // Порциями, пока они в кэше: иначе журнал всей папки копился бы в памяти.
     if jbuf.len > 64 << 10 { save(); }

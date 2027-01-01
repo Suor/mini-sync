@@ -241,7 +241,8 @@ fn Sync.scan_dir(mut s: Sync, f: u64, id: u32, dir: i32, up: Gate, full: bool) n
         enter(mut s.path, base, s.ix.name_of(sub.id))
         let r = try s.scan_dir(f, sub.id, below, sub.gate, full)
         Sys.close(below)
-        if r is .Err(e) { s.stop_folder(f, why(e.code)) }
+        // Удалён посреди обхода: об этом скажет событие от родителя.
+        if r is .Err(e) && e.code != ENOENT { s.stop_folder(f, why(e.code)) }
     }
     // Порциями, пока они в кэше: иначе журнал всей папки копился бы в памяти.
     if s.log.buf.len() > 64 << 10 { s.log.save() }

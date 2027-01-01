@@ -521,6 +521,9 @@ proc scan_dir, rbx, r12, r13, r14, r15
     sys close, r14
     test r15, r15
     jns .sub
+    ; Удалён посреди обхода: об этом скажет событие от родителя.
+    cmp r15, -ENOENT
+    je .sub
     invoke reason, r15
     invoke stop_folder, [%$folder], rax
     jmp .sub
