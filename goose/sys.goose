@@ -28,6 +28,7 @@ const E_TORN = -1006;
 const E_CLOSED = -1007;
 const E_WRONG = -1008;
 const E_CONFIG = -1009;
+const E_WOKE = -1010;
 
 const NOREPLACE: u32 = 1;
 const EXCHANGE: u32 = 2;
@@ -66,6 +67,7 @@ extern fn ms_getdents(fd: i32, b: u8[:]) -> i64;
 extern fn ms_realpath(path: const u8[:], out: u8[:]) -> i64;
 extern fn ms_lock(path: const u8[:]) -> i64;
 extern fn ms_inotify() -> i64;
+extern fn ms_waker() -> i64;
 extern fn ms_watch(ino: i32, path: const u8[:], mask: u32) -> i64;
 extern fn ms_unwatch(ino: i32, wd: i32);
 extern fn ms_ip(s: const u8[:]) -> i64;
@@ -98,6 +100,7 @@ fn put_error(out: u8[>..]&, e: i64) {
         E_CLOSED => out.append("connection closed"),
         E_WRONG => out.append("wrong peer or version"),
         E_CONFIG => out.append("new config"),
+        E_WOKE => out.append("woke up"),
         _ => format(out, "errno ", -e),
     }
 }

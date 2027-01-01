@@ -47,6 +47,7 @@ const e_torn = i64(-1006)
 const e_closed = i64(-1007)
 const e_wrong = i64(-1008)
 const e_config = i64(-1009)
+const e_woke = i64(-1010)
 
 const noreplace = u32(1)
 const exchange = u32(2)
@@ -90,6 +91,8 @@ fn C.ms_getdents(fd int, b &u8, n int) i64
 fn C.ms_realpath(path &u8, path_len int, out &u8, n int) i64
 fn C.ms_lock(path &u8, path_len int) i64
 fn C.ms_inotify() i64
+
+fn C.ms_waker() i64
 fn C.ms_watch(ino int, path &u8, path_len int, mask u32) i64
 fn C.ms_unwatch(ino int, wd int)
 fn C.ms_ip(s &u8, s_len int) i64
@@ -287,6 +290,11 @@ fn sys_inotify() i64 {
 }
 
 @[inline]
+fn sys_waker() i64 {
+	return C.ms_waker()
+}
+
+@[inline]
 fn sys_watch(ino int, path string, mask u32) i64 {
 	return C.ms_watch(ino, path.str, path.len, mask)
 }
@@ -390,6 +398,7 @@ fn put_error(mut out []u8, e i64) {
 		e_closed { 'connection closed' }
 		e_wrong { 'wrong peer or version' }
 		e_config { 'new config' }
+		e_woke { 'woke up' }
 		else { 'errno ' }
 	})
 	if e > e_changed {

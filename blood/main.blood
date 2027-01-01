@@ -316,6 +316,7 @@ fn Sync.run(mut s: Sync, ctl: i32) needs { Sys } {
     // Разные сроки, чтобы встречные вызовы не сталкивались раз за разом.
     let first_redial: i64 = if s.me == 1 { 1000 } else { 2000 }
     let redial = first_redial
+    let waker = Sys.waker().to_i32()
     while true {
         now = Sys.mono()
         // Адрес может появиться позже программы: сеть при включении поднимается не сразу.
@@ -373,15 +374,24 @@ fn Sync.run(mut s: Sync, ctl: i32) needs { Sys } {
         let more = s.serve_head < s.serves.len() || s.unsent()
         if s.rescan || s.greeted && s.queued() == 0 && more { due = now }
         let want = if !s.peer.connected { POLLOUT } else if s.queued() > 0 { POLLIN | POLLOUT } else { POLLIN }
-        let fds: [PollFd; 5] = [
+        let fds: [PollFd; 6] = [
             .{ fd: if calm { s.ino } else { -1 }, events: POLLIN },
             .{ fd: ctl, events: POLLIN },
             .{ fd: listener, events: POLLIN },
             .{ fd: s.peer.fd, events: want },
             .{ fd: config_ino, events: POLLIN },
+            .{ fd: waker, events: POLLIN },
         ]
         let _ = Sys.poll(mut fds, std.num.max(due - Sys.mono(), 0))
 
+        if fds[5].revents != 0 {
+            let _ = Sys.read(waker, mut s.scratch)
+            // Во сне часы соединения стоят: сам ноутбук ещё долго считал бы его живым.
+            s.disconnect(E_WOKE, true)
+            dial = Sys.mono()
+            redial = first_redial
+            continue
+        }
         if fds[0].revents != 0 {
             s.read_events()
             let t = Sys.mono()

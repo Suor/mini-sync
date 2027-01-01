@@ -220,8 +220,15 @@ static int watch_config(void) {
     return fd;
 }
 
+// Готов к чтению, когда машина проснулась или часы перевели.
+static int watch_wakes(void) {
+    int fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+    timerfd_settime(fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &(struct itimerspec){ .it_value.tv_sec = 1L << 33 }, 0);
+    return fd;
+}
+
 static _Noreturn void run(int ctl) {
-    int listener = -1, config_ino = watch_config();
+    int listener = -1, config_ino = watch_config(), waker = watch_wakes();
     u64 sum = 0;
     for (Folder *f = folders; f < folders + nfolders; f++) sum = sum_rules(&f->rules, xxh64(f->name, strlen(f->name), sum));
     set_rules_hash(sum);
@@ -296,9 +303,18 @@ static _Noreturn void run(int ctl) {
             { listener, POLLIN, 0 },
             { peer.fd, !peer.connected ? POLLOUT : queued() ? POLLIN | POLLOUT : POLLIN, 0 },
             { config_ino, POLLIN, 0 },
+            { waker, POLLIN, 0 },
         };
         poll(fds, sizeof fds / sizeof *fds, max(due - mono_ms(), 0));
 
+        if (fds[5].revents) {
+            u64 n;
+            read(waker, &n, sizeof n);
+            // Во сне часы соединения стоят: сам ноутбук ещё долго считал бы его живым.
+            disconnect(E_WOKE, true);
+            next_dial = mono_ms(), redial = first_redial;
+            continue;
+        }
         if (fds[0].revents) {
             read_events();
             i64 t = mono_ms();

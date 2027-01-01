@@ -121,6 +121,7 @@ const char *reason(i64 e) {
     case E_CLOSED: return "connection closed";
     case E_WRONG: return "wrong peer or version";
     case E_CONFIG: return "new config";
+    case E_WOKE: return "woke up";
     }
     return strerror(-e);
 }

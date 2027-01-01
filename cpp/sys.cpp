@@ -36,7 +36,7 @@ template <class... A> [[noreturn]] void die(std::format_string<A...> fmt, A &&..
 // ---- Ошибки ----
 
 // Номер errno или своя причина за их пределами.
-enum class Err : int { changed = 1001, stopped, peer, wait, torn, closed, wrong, config };
+enum class Err : int { changed = 1001, stopped, peer, wait, torn, closed, wrong, config, woke };
 template <class T = void> using Result = std::expected<T, Err>;
 using Bad = std::unexpected<Err>;
 
@@ -51,6 +51,7 @@ std::string reason(Err e) {
     case Err::closed: return "connection closed";
     case Err::wrong: return "wrong peer or version";
     case Err::config: return "new config";
+    case Err::woke: return "woke up";
     }
     return std::strerror(int(e));
 }

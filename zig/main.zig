@@ -284,12 +284,21 @@ fn watchConfig() sys.Errno!sys.Fd {
     return fd;
 }
 
+/// Готов к чтению, когда машина проснулась или часы перевели.
+fn watchWakes() sys.Errno!sys.Fd {
+    const fd: sys.Fd = @intCast(try sys.check(linux.timerfd_create(.REALTIME, .{ .NONBLOCK = true, .CLOEXEC = true })));
+    const never: linux.itimerspec = .{ .it_interval = .{ .sec = 0, .nsec = 0 }, .it_value = .{ .sec = 1 << 33, .nsec = 0 } };
+    try sys.done(linux.timerfd_settime(fd, .{ .ABSTIME = true, .CANCEL_ON_SET = true }, &never, null));
+    return fd;
+}
+
 fn settled() ?i64 {
     return @min(scan.last_event + settle, (scan.first_event orelse return null) + settle_max);
 }
 
 fn run(ctl: sys.Fd) !noreturn {
     const config_ino = try watchConfig();
+    const waker = try watchWakes();
     var listener: sys.Fd = -1;
     var sum: u64 = 0;
     for (index.folders) |f| sum = f.rules.sum(sys.hash(sum, f.name));
@@ -372,9 +381,18 @@ fn run(ctl: sys.Fd) !noreturn {
             .{ .fd = listener, .events = POLL.IN, .revents = 0 },
             .{ .fd = peer.fd, .events = peer_events, .revents = 0 },
             .{ .fd = config_ino, .events = POLL.IN, .revents = 0 },
+            .{ .fd = waker, .events = POLL.IN, .revents = 0 },
         };
         _ = linux.poll(&fds, fds.len, @intCast(@max(due - sys.monoMs(), 0)));
 
+        if (fds[5].revents != 0) {
+            if (sys.read(waker, &sys.scratch)) |_| {} else |_| {}
+            // Во сне часы соединения стоят: сам ноутбук ещё долго считал бы его живым.
+            net.disconnect(error.Woke, true);
+            next_dial = sys.monoMs();
+            redial = first_redial;
+            continue;
+        }
         if (fds[0].revents != 0) {
             scan.readEvents();
             const t = sys.monoMs();

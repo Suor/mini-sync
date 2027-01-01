@@ -31,6 +31,7 @@ const E_TORN: i64 = -1006
 const E_CLOSED: i64 = -1007
 const E_WRONG: i64 = -1008
 const E_CONFIG: i64 = -1009
+const E_WOKE: i64 = -1010
 
 const NOREPLACE: u32 = 1
 const EXCHANGE: u32 = 2
@@ -79,6 +80,7 @@ extern service Sys {
     fn realpath(path: [u8], mut out: [u8]) -> i64 = "ms_realpath"
     fn lock(path: [u8]) -> i64 = "ms_lock"
     fn inotify() -> i64 = "ms_inotify"
+    fn waker() -> i64 = "ms_waker"
     fn watch(ino: i32, path: [u8], mask: u32) -> i64 = "ms_watch"
     fn unwatch(ino: i32, wd: i32) = "ms_unwatch"
     fn ip(s: [u8]) -> i64 = "ms_ip"
@@ -117,6 +119,7 @@ fn why(code: i64) -> str {
         E_CLOSED => "connection closed",
         E_WRONG => "wrong peer or version",
         E_CONFIG => "new config",
+        E_WOKE => "woke up",
         _ => "errno ${-code}",
     }
 }

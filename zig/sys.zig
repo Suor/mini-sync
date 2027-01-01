@@ -65,7 +65,7 @@ const errors = list: {
     break :list all;
 };
 
-pub const Fail = error{ Changed, Stopped, Peer, Waiting, Torn, Closed, Wrong, NewConfig } || Errno;
+pub const Fail = error{ Changed, Stopped, Peer, Waiting, Torn, Closed, Wrong, NewConfig, Woke } || Errno;
 
 pub fn reason(e: Fail) []const u8 {
     return switch (e) {
@@ -77,6 +77,7 @@ pub fn reason(e: Fail) []const u8 {
         error.Closed => "connection closed",
         error.Wrong => "wrong peer or version",
         error.NewConfig => "new config",
+        error.Woke => "woke up",
         else => for (errors, texts) |known, text| {
             if (known == e) break text;
         } else "Unknown error",

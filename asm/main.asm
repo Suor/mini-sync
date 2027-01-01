@@ -549,6 +549,25 @@ proc watch_config, rbx
     mov rax, rbx
     return
 endproc
+
+; watch_wakes → готов к чтению, когда машина проснулась или часы перевели.
+proc watch_wakes, rbx
+    local %$never, 32
+    frame
+    sys timerfd_create, CLOCK_REALTIME, O_NONBLOCK | O_CLOEXEC
+    mov rbx, rax
+    xor eax, eax
+    mov [%$never], rax
+    mov [%$never + 8], rax
+    mov [%$never + 24], rax
+    bts rax, 33
+    mov [%$never + 16], rax
+    sys timerfd_settime, rbx, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &%$never, 0
+    mov rax, rbx
+    return
+endproc
+TFD_TIMER_ABSTIME equ 1
+TFD_TIMER_CANCEL_ON_SET equ 2
 IN_NONBLOCK equ O_NONBLOCK
 IN_CLOEXEC equ O_CLOEXEC
 
@@ -685,6 +704,7 @@ proc run
     local %$ctl
     local %$listener
     local %$config_events
+    local %$waker
     local %$now
     local %$tick
     local %$next_scan
@@ -697,12 +717,14 @@ proc run
     local %$first_redial
     local %$redial
     local %$wait, 16
-    local %$fds, 5 * PollFd_size
+    local %$fds, 6 * PollFd_size
     frame
     mov [%$ctl], rdi
     call allow_more_files
     call watch_config
     mov [%$config_events], rax
+    call watch_wakes
+    mov [%$waker], rax
     mov qword [%$listener], -1
 
     xor r12d, r12d
@@ -912,6 +934,7 @@ proc run
     wait_for 2, [%$listener], POLLIN
     wait_for 3, [peer + Peer.fd], ecx
     wait_for 4, [%$config_events], POLLIN
+    wait_for 5, [%$waker], POLLIN
     call mono_ms
     sub r12, rax
     mov eax, 0
@@ -920,11 +943,22 @@ proc run
     mov [%$wait], rax
     imul rdx, rdx, 1000000
     mov [%$wait + 8], rdx
-    sys ppoll, &%$fds, 5, &%$wait, 0, 0
+    sys ppoll, &%$fds, 6, &%$wait, 0, 0
 
 %macro happened 1
     cmp word [%$fds + %1 * PollFd_size + PollFd.revents], 0
 %endmacro
+    happened 5
+    je .events
+    sys read, [%$waker], &scratch, 8
+    ; Во сне часы соединения стоят: сам ноутбук ещё долго считал бы его живым.
+    invoke disconnect, E_WOKE, 1
+    call mono_ms
+    mov [%$next_dial], rax
+    mov rax, [%$first_redial]
+    mov [%$redial], rax
+    jmp .loop
+.events:
     happened 0
     je .config_event
     call read_events

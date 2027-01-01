@@ -376,6 +376,7 @@ fn (mut a App) run(ctl int) {
 	// Разные сроки, чтобы встречные вызовы не сталкивались раз за разом.
 	first_redial := if a.me == 1 { i64(1000) } else { i64(2000) }
 	mut redial := first_redial
+	waker := int(sys_waker())
 	for {
 		now = sys_mono()
 		// Адрес может появиться позже программы: сеть при включении поднимается не сразу.
@@ -466,9 +467,18 @@ fn (mut a App) run(ctl int) {
 			PollFd{ fd: i32(listener), events: pollin },
 			PollFd{ fd: i32(a.peer.fd), events: want },
 			PollFd{ fd: i32(config_ino), events: pollin },
+			PollFd{ fd: i32(waker), events: pollin },
 		]!
 		sys_poll(&fds[0], fds.len, max(due - sys_mono(), 0))
 
+		if fds[5].revents != 0 {
+			sys_read(waker, a.scratch.data, a.scratch.len)
+			// Во сне часы соединения стоят: сам ноутбук ещё долго считал бы его живым.
+			a.disconnect(e_woke, true)
+			dial = sys_mono()
+			redial = first_redial
+			continue
+		}
 		if fds[0].revents != 0 {
 			a.read_events()
 			t := sys_mono()

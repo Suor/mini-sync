@@ -28,7 +28,7 @@ typedef int64_t i64;
 #define R(x) ({ i64 r_ = (x); r_ < 0 ? -(i64)errno : r_; })
 
 // Свои причины идут за пределами errno.
-enum { E_CHANGED = -1001, E_STOPPED = -1002, E_PEER = -1003, E_WAIT = -1004, E_NAME = -1005, E_TORN = -1006, E_CLOSED = -1007, E_WRONG = -1008, E_CONFIG = -1009 };
+enum { E_CHANGED = -1001, E_STOPPED = -1002, E_PEER = -1003, E_WAIT = -1004, E_NAME = -1005, E_TORN = -1006, E_CLOSED = -1007, E_WRONG = -1008, E_CONFIG = -1009, E_WOKE = -1010 };
 
 // ---- sys.c ----
 

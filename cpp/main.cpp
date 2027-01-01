@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/timerfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -98,7 +99,7 @@ public:
     Daemon(char **args, std::string file, Config with) : args(args), file(std::move(file)), cfg(std::move(with)) { ix.open_journal(state_dir + "/journal"); }
 
     [[noreturn]] void run() {
-        const Fd config_events = watch_config();
+        const Fd config_events = watch_config(), waker = watch_wakes();
         u64 sum = 0;
         for (const Folder &f : cfg.folders) sum = f.rules.sum(xxh64(f.name, sum));
         ix.set_rules_hash(sum);
@@ -172,9 +173,18 @@ public:
                 {listener, POLLIN, 0},
                 {link.fd(), short(!link.connected() ? POLLOUT : link.queued() ? POLLIN | POLLOUT : POLLIN), 0},
                 {config_events, POLLIN, 0},
+                {waker, POLLIN, 0},
             };
             poll(fds, std::size(fds), int(std::max(due - mono_ms(), i64(0))));
-            const auto &[events, asked, calls, peer, config] = fds;
+            const auto &[events, asked, calls, peer, config, wake] = fds;
+            if (wake.revents) {
+                u64 n;
+                read(waker, &n, sizeof n);
+                // Во сне часы соединения стоят: сам ноутбук ещё долго считал бы его живым.
+                link.disconnect(Err::woke, true);
+                next_dial = mono_ms(), redial = first_redial;
+                continue;
+            }
 
             if (events.revents) {
                 scan.read_events();
@@ -293,6 +303,14 @@ private:
         const auto why = now ? "" : now.error();
         if (!why.empty() && why != config_error) std::println(stderr, "previous config stays in force: {}", why);
         config_error = why;
+    }
+
+    // Готов к чтению, когда машина проснулась или часы перевели.
+    static Fd watch_wakes() {
+        Fd fd(timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC));
+        const itimerspec never{{}, {1L << 33, 0}};
+        timerfd_settime(fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &never, nullptr);
+        return fd;
     }
 
     // Следит за каталогом файла настройки; отдельно, потому что он может быть и синхронизируемым.

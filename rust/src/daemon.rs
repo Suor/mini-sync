@@ -258,6 +258,15 @@ fn tune(fd: i32) {
     unsafe { libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_CONGESTION, c"bbr".as_ptr() as *const _, 3) };
 }
 
+/// Готов к чтению, когда машина проснулась или часы перевели.
+fn waker() -> Result<Fd> {
+    let fd = Fd(sys::check(unsafe { libc::timerfd_create(libc::CLOCK_REALTIME, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) })?);
+    let never = libc::itimerspec { it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 }, it_value: libc::timespec { tv_sec: 1 << 33, tv_nsec: 0 } };
+    let flags = libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET;
+    sys::check(unsafe { libc::timerfd_settime(fd.0, flags, &never, std::ptr::null_mut()) })?;
+    Ok(fd)
+}
+
 fn is_temp(name: &[u8]) -> bool {
     name.starts_with(b".mini-sync.") || name.ends_with(b".tmp") && (name.starts_with(b".syncthing.") || name.starts_with(b"~syncthing~"))
 }
@@ -1931,6 +1940,7 @@ impl Daemon {
     pub fn run(mut self, control: UnixListener) -> Result<()> {
         control.set_nonblocking(true)?;
         let mut listen: Option<TcpListener> = None;
+        let waker = waker()?;
         let rules = self.folders.iter().fold(0, |sum, f| xxh64(&f.rules.sum().to_le_bytes(), xxh64(f.name.as_bytes(), sum)));
         self.journal.set_rules(rules);
         self.scan_all();
@@ -2023,11 +2033,20 @@ impl Daemon {
                 pfd(listen.as_ref().map_or(-1, |l| l.as_raw_fd()), true, libc::POLLIN),
                 pfd(sock, true, want),
                 pfd(self.cfg_ino.0, true, libc::POLLIN),
+                pfd(waker.0, true, libc::POLLIN),
             ];
             let wait = due.saturating_duration_since(Instant::now());
             let ms = wait.as_millis() as i32 + (wait.subsec_nanos() % 1_000_000 > 0) as i32;
             unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as u64, ms) };
 
+            if fds[5].revents != 0 {
+                let mut buf = [0u8; 8];
+                unsafe { libc::read(waker.0, buf.as_mut_ptr() as *mut _, buf.len()) };
+                // Во сне часы соединения стоят: сам ноутбук ещё долго считал бы его живым.
+                self.disconnect("woke up", true);
+                (dial, redial) = (Instant::now(), first_redial);
+                continue;
+            }
             if fds[0].revents != 0 {
                 self.read_events();
                 let now = Instant::now();

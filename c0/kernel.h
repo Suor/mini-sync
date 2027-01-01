@@ -9,6 +9,7 @@
 #include <linux/in.h>
 #include <linux/io_uring.h>
 #include <linux/inotify.h>
+#include <linux/timerfd.h>
 #include <linux/mman.h>
 #include <linux/openat2.h>
 #include <linux/socket.h>
@@ -79,6 +80,8 @@ static inline ssize_t copy_file_range(int src, int dst, size_t n) { return CALL(
 static inline int inotify_init(int flags) { return CALL(inotify_init1, flags); }
 static inline int inotify_add_watch(int fd, const char *path, u32 mask) { return CALL(inotify_add_watch, fd, path, mask); }
 static inline int inotify_rm_watch(int fd, int wd) { return CALL(inotify_rm_watch, fd, wd); }
+static inline int timerfd_create(int clock, int flags) { return CALL(timerfd_create, clock, flags); }
+static inline int timerfd_settime(int fd, int flags, const struct itimerspec *t, struct itimerspec *old) { return CALL(timerfd_settime, fd, flags, t, old); }
 static inline int poll(struct pollfd *fds, size_t n, long ms) {
     struct timespec t = { ms / 1000, ms % 1000 * 1000000 };
     return CALL(ppoll, fds, n, &t, 0, 0);

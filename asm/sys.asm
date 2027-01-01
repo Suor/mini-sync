@@ -384,7 +384,8 @@ mono_ms:
 
 section .rodata
 own_reasons:
-    dq .config, .wrong, .closed, .torn, .name, .wait, .peer, .stopped, .changed
+    dq .woke, .config, .wrong, .closed, .torn, .name, .wait, .peer, .stopped, .changed
+.woke: db "woke up", 0
 .config: db "new config", 0
 .wrong: db "wrong peer or version", 0
 .closed: db "connection closed", 0
@@ -398,8 +399,8 @@ section .text
 
 ; reason(ошибка) → строка. Портит только rax и rdi.
 reason:
-    lea rax, [rdi - E_CONFIG]
-    cmp rax, E_CHANGED - E_CONFIG
+    lea rax, [rdi - E_WOKE]
+    cmp rax, E_CHANGED - E_WOKE
     ja .kernel
     mov rax, [own_reasons + rax * 8]
     ret

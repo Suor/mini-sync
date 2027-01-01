@@ -260,6 +260,7 @@ fn run(ctl: i32) {
     // Разные сроки, чтобы встречные вызовы не сталкивались раз за разом.
     let first_redial = if me == 1 { 1000 } else { 2000 };
     var redial = first_redial;
+    let waker = ms_waker() as! i32;
     loop {
         now = ms_mono();
         // Адрес может появиться позже программы: сеть при включении поднимается не сразу.
@@ -318,15 +319,24 @@ fn run(ctl: i32) {
         let more = serve_head < serves.len || changed_head < changed.len;
         if rescan || greeted && queued() == 0 && more { due = now; }
         let want = if !peer.connected { POLLOUT } else if queued() > 0 { POLLIN | POLLOUT } else { POLLIN };
-        var fds: PollFd[5] = [
+        var fds: PollFd[6] = [
             PollFd { fd: if calm { ino } else { -1 }, events: POLLIN },
             PollFd { fd: ctl, events: POLLIN },
             PollFd { fd: listener, events: POLLIN },
             PollFd { fd: peer.fd, events: want },
             PollFd { fd: config_ino, events: POLLIN },
+            PollFd { fd: waker, events: POLLIN },
         ];
         ms_poll(fds, max(due - ms_mono(), 0));
 
+        if fds[5].revents != 0 {
+            ms_read(waker, scratch);
+            // Во сне часы соединения стоят: сам ноутбук ещё долго считал бы его живым.
+            disconnect(E_WOKE, true);
+            dial = ms_mono();
+            redial = first_redial;
+            continue;
+        }
         if fds[0].revents != 0 {
             read_events();
             let t = ms_mono();

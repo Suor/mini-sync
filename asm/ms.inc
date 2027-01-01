@@ -256,6 +256,8 @@ SYS_fchmodat equ 268
 SYS_ppoll equ 271
 SYS_sync_file_range equ 277
 SYS_utimensat equ 280
+SYS_timerfd_create equ 283
+SYS_timerfd_settime equ 286
 SYS_accept4 equ 288
 SYS_inotify_init1 equ 294
 SYS_prlimit64 equ 302
@@ -458,6 +460,7 @@ E_TORN equ -1006
 E_CLOSED equ -1007
 E_WRONG equ -1008
 E_CONFIG equ -1009
+E_WOKE equ -1010
 
 K_FILE equ 1
 K_DIR equ 2

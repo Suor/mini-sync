@@ -16,6 +16,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/inotify.h>
+#include <sys/timerfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -214,6 +215,12 @@ int64_t ms_lock(S path) {
 }
 
 int64_t ms_inotify(void) { return R(inotify_init1(IN_NONBLOCK | IN_CLOEXEC)); }
+// Готов к чтению, когда машина проснулась или часы перевели.
+int64_t ms_waker(void) {
+    int fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+    timerfd_settime(fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &(struct itimerspec){ .it_value.tv_sec = 1L << 33 }, 0);
+    return R(fd);
+}
 int64_t ms_watch(int32_t ino, S path, uint32_t mask) { Z(p, path); return R(inotify_add_watch(ino, p, mask)); }
 void ms_unwatch(int32_t ino, int32_t wd) { inotify_rm_watch(ino, wd); }
 
