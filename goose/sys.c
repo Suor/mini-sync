@@ -93,7 +93,8 @@ int64_t ms_mkdir(int32_t dir, S name) { Z(n, name); return R(mkdirat(dir, n, 075
 int64_t ms_chmod(int32_t dir, S name, uint16_t mode) { Z(n, name); return R(fchmodat(dir, n, mode, 0)); }
 int64_t ms_utime(int32_t dir, S name, int64_t t) {
     Z(n, name);
-    struct timespec ts[2] = { { 0, UTIME_OMIT }, { t / NS, t % NS } };
+    // Оба времени сразу: смену одного mtime ядро выдаёт за запись в файл.
+    struct timespec ts[2] = { { 0, UTIME_NOW }, { t / NS, t % NS } };
     if (ts[1].tv_nsec < 0) ts[1].tv_nsec += NS, ts[1].tv_sec--;
     return R(utimensat(dir, n, ts, AT_SYMLINK_NOFOLLOW));
 }

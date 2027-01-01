@@ -197,7 +197,8 @@ static struct timespec to_time(i64 t) {
 }
 // Без имени — сам dir.
 int set_mtime(int dir, const char *name, i64 t) {
-    struct timespec ts[2] = { { 0, UTIME_OMIT }, to_time(t) };
+    // Оба времени сразу: смену одного mtime ядро выдаёт за запись в файл.
+    struct timespec ts[2] = { { 0, UTIME_NOW }, to_time(t) };
     return R(utimensat(dir, name, ts, name ? AT_SYMLINK_NOFOLLOW : 0));
 }
 

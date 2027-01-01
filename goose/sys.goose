@@ -5,6 +5,8 @@ import os;
 struct Meta { size: u64 = 0, mtime: i64 = 0, ino: u64 = 0, mode: u16 = 0, kind: u8 = 0 }
 // Бит в mode: содержимое сменилось при тех же размере и mtime, верить им нельзя.
 const SWAPPED: u16 = 0x8000;
+// Писали после последней сверки. Не для пира и не для журнала.
+const TOUCHED: u16 = 0x4000;
 struct PollFd { fd: i32, events: i16, revents: i16 = 0 }
 
 const FILE: u8 = 1;

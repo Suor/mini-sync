@@ -161,14 +161,18 @@ fn observe(id: u32, m: Meta, dir: i32, name: const u8[:]) {
         var was = meta_of(id);
         let new = was.ino == 0 && m.ino != 0;
         if new { was.ino = m.ino; }
-        if was == m && target_of(id) == link_buf[..n] {
+        // Время ядро меняет раньше данных: прочитанное между ними — ещё старое.
+        if e.mode & TOUCHED == 0 && was == m && target_of(id) == link_buf[..n] {
             if new {
                 e.ino = m.ino;
                 log_entry(id);
             }
             return;
         }
-        swapped = m.kind == FILE && was.size == m.size && was.mtime == m.mtime && (was.ino != m.ino || e.mode & SWAPPED != 0);
+        // Время вернули назад: под ним у пира ещё прежнее содержимое.
+        let back = m.mtime < was.mtime;
+        let same = was.size == m.size && was.mtime == m.mtime;
+        swapped = m.kind == FILE && (back || same && (was.ino != m.ino || e.mode & (SWAPPED | TOUCHED) != 0));
         if e.kind == DIR && m.kind != DIR {
             bury_children(id);
             unwatch(id);
@@ -410,6 +414,7 @@ fn on_event(wd: u32, mask: u32, name: const u8[:]) {
         if is_dir && mask & IN_MOVED_FROM != 0 { unwatch(known); }
         if !is_dir && ents[known].state == LIVE {
             mark_dirty(known);
+            if mask & IN_MODIFY != 0 { ents[known].mode |= TOUCHED; }
             if closed || mask & IN_MOVED_TO != 0 { hurry(known); }
             return;
         }

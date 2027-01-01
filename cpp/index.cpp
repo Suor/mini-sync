@@ -242,7 +242,7 @@ public:
     Meta meta(u32 id) const {
         const Entry &e = ents[id];
         const bool link = e.kind == Kind::link && e.state != State::dead;
-        return {e.kind, u16(e.mode & ~SWAPPED), link ? 0 : e.size, link ? 0 : e.mtime, e.kind == Kind::file ? e.ino : 0};
+        return {e.kind, u16(e.mode & ~(SWAPPED | TOUCHED)), link ? 0 : e.size, link ? 0 : e.mtime, e.kind == Kind::file ? e.ino : 0};
     }
 
     // path — где держать путь, пока запись не закодирована.
@@ -250,7 +250,7 @@ public:
         const Entry &e = ents[id];
         path_of(id, path);
         Rec r{u16(root(id)), e.state, meta(id), e.ver, e.seq, path.z(), target(id)};
-        r.m.mode = e.mode;
+        r.m.mode = u16(e.mode & ~TOUCHED);
         return r;
     }
 

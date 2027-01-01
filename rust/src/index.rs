@@ -1,5 +1,5 @@
 //! Дерево всех папок в плоских массивах и его журнал на диске.
-use crate::sys::{DIR, FILE, LINK, Meta, SWAPPED};
+use crate::sys::{DIR, FILE, LINK, Meta, SWAPPED, TOUCHED};
 use std::fs::File;
 use std::io::{Error, Result, Write};
 use std::os::fd::AsRawFd;
@@ -263,7 +263,7 @@ impl Index {
         let link = e.kind == LINK && e.state != DEAD;
         Meta {
             kind: e.kind,
-            mode: e.mode & !SWAPPED,
+            mode: e.mode & !(SWAPPED | TOUCHED),
             size: if link { 0 } else { e.size },
             mtime: if link { 0 } else { e.mtime },
             ino: if e.kind == FILE { e.ino } else { 0 },
@@ -275,7 +275,7 @@ impl Index {
         let m = self.meta(id);
         out.extend((self.root(id) as u16).to_le_bytes());
         out.extend([e.state, e.kind]);
-        out.extend(e.mode.to_le_bytes());
+        out.extend((e.mode & !TOUCHED).to_le_bytes());
         out.extend(m.size.to_le_bytes());
         out.extend(m.mtime.to_le_bytes());
         out.extend(e.ver[0].to_le_bytes());

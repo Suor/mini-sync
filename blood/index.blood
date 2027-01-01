@@ -155,7 +155,7 @@ fn Index.meta_of(ix: Index, id: u32) -> Meta {
         size: if link { 0 } else { e.size }
         mtime: if link { 0 } else { e.mtime }
         ino: if e.kind == FILE { e.ino } else { 0 }
-        mode: e.mode & ~SWAPPED
+        mode: e.mode & ~(SWAPPED | TOUCHED)
         kind: e.kind
     }
 }
@@ -166,7 +166,7 @@ fn Index.encode(ix: Index, mut out: Vec<u8>, id: u32) {
     out.push_u16_le(ix.root_of(id).to_u16())
     out.push(e.state)
     out.push(e.kind)
-    out.push_u16_le(e.mode)
+    out.push_u16_le(e.mode & ~TOUCHED)
     out.push_u64_le(m.size)
     out.push_u64_le(m.mtime.to_u64())
     put_ver(mut out, e.ver)

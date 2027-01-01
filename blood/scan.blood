@@ -137,15 +137,18 @@ fn Sync.observe(mut s: Sync, id: u32, m: Meta, dir: i32, name: [u8]) needs { Sys
         let was = s.ix.meta_of(id)
         let fresh = was.ino == 0 && m.ino != 0
         if fresh { was.ino = m.ino }
-        if was == m && s.ix.target_of(id) == s.link[..n] {
+        // Время ядро меняет раньше данных: прочитанное между ними — ещё старое.
+        if s.ix.ents[i].mode & TOUCHED == 0 && was == m && s.ix.target_of(id) == s.link[..n] {
             if fresh {
                 s.ix.ents[i].ino = m.ino
                 s.log_entry(id)
             }
             return
         }
-        swapped = m.kind == FILE && was.size == m.size && was.mtime == m.mtime
-            && (was.ino != m.ino || s.ix.ents[i].mode & SWAPPED != 0)
+        // Время вернули назад: под ним у пира ещё прежнее содержимое.
+        let back = m.mtime < was.mtime
+        let same = was.size == m.size && was.mtime == m.mtime
+        swapped = m.kind == FILE && (back || same && (was.ino != m.ino || s.ix.ents[i].mode & (SWAPPED | TOUCHED) != 0))
         if s.ix.ents[i].kind == DIR && m.kind != DIR {
             s.bury_children(id)
             s.unwatch(id)
@@ -397,6 +400,7 @@ fn Sync.on_event(mut s: Sync, wd: u32, mask: u32, name: [u8]) needs { Sys } {
         if dir && mask & IN_MOVED_FROM != 0 { s.unwatch(known) }
         if !dir && s.ix.at(known).state == LIVE {
             s.mark_dirty(known)
+            if mask & IN_MODIFY != 0 { s.ix.ents[known.to_u64()].mode |= TOUCHED }
             if closed || mask & IN_MOVED_TO != 0 { s.hurry(known) }
             return
         }

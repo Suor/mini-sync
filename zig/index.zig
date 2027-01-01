@@ -229,7 +229,7 @@ pub fn metaOf(id: u32) Meta {
     return .{
         .size = if (link) 0 else e.size,
         .mtime = if (link) 0 else e.mtime,
-        .mode = e.mode & ~@as(u16, sys.swapped),
+        .mode = e.mode & ~@as(u16, sys.swapped | sys.touched),
         .kind = e.kind,
         .ino = if (e.kind == .file) e.ino else 0,
     };
@@ -243,7 +243,7 @@ pub fn encode(out: *sys.Bytes, id: u32) void {
         .folder = @intCast(rootOf(id)),
         .state = e.state,
         .kind = e.kind,
-        .mode = e.mode,
+        .mode = e.mode & ~@as(u16, sys.touched),
         .size = m.size,
         .mtime = m.mtime,
         .ver = e.ver,

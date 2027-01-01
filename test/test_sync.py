@@ -375,6 +375,25 @@ def test_git_repo(pair):
     assert git(b, "status", "--porcelain", "src") == ""
 
 
+@pytest.mark.parametrize("noticed", [False, True])
+def test_edit_in_place_keeping_mtime(pair, noticed):
+    a, b = pair.a.dir, pair.b.dir
+    write(a / "f", b"1" * 500_000)
+    pair.start()
+    was, journal = (a / "f").stat(), pair.a.state / "journal"
+    size = journal.stat().st_size
+    # Правку замечают или вместе с возвратом времени, или раньше, но b о ней ещё не знает.
+    frozen = (pair.b if noticed else pair.a).proc
+    frozen.send_signal(signal.SIGSTOP)
+    with (a / "f").open("r+b") as f:
+        f.write(b"2" * 1000)
+    if noticed:
+        until(lambda: journal.stat().st_size > size)
+    os.utime(a / "f", ns=(was.st_atime_ns, was.st_mtime_ns))
+    frozen.send_signal(signal.SIGCONT)
+    pair.sync(lambda: (b / "f").read_bytes() == b"2" * 1000 + b"1" * 499_000)
+
+
 def test_file_replaced_by_its_double(pair):
     a, b = pair.a.dir, pair.b.dir
     stamp = 1_700_000_000_123_456_789

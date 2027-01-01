@@ -235,6 +235,8 @@ Result<Fd> own(long fd) {
 enum class Kind : u8 { none, file, dir, link, other };
 // Бит в mode: содержимое сменилось при тех же размере и mtime, верить им нельзя.
 constexpr u16 SWAPPED = 0x8000;
+// Писали после последней сверки. Не для пира и не для журнала.
+constexpr u16 TOUCHED = 0x4000;
 // Пометка поля, которого нет в общем виде записи.
 struct Local {};
 struct Meta {
@@ -284,16 +286,17 @@ string_view read_link(int dir, Zstr name, std::span<char> to) {
     return {to.data(), size_t(std::max<ssize_t>(n, 0))};
 }
 
-std::array<timespec, 2> only_mtime(i64 t) {
+std::array<timespec, 2> times(i64 t) {
     const i64 ns = (t % SECOND + SECOND) % SECOND;
-    return {timespec{0, UTIME_OMIT}, timespec{(t - ns) / SECOND, ns}};
+    // Оба времени сразу: смену одного mtime ядро выдаёт за запись в файл.
+    return {timespec{0, UTIME_NOW}, timespec{(t - ns) / SECOND, ns}};
 }
 // was — какие права уже есть.
 Result<> set_meta(int fd, u16 was, const Meta &m) {
     if (was != (m.mode & 0777) && fchmod(fd, m.mode) < 0) return Bad(last_error());
-    return done(futimens(fd, only_mtime(m.mtime).data()));
+    return done(futimens(fd, times(m.mtime).data()));
 }
-Result<> set_mtime(int dir, Zstr name, i64 t) { return done(utimensat(dir, name.c(), only_mtime(t).data(), AT_SYMLINK_NOFOLLOW)); }
+Result<> set_mtime(int dir, Zstr name, i64 t) { return done(utimensat(dir, name.c(), times(t).data(), AT_SYMLINK_NOFOLLOW)); }
 
 // Сколько прочитано: меньше n — файл кончился.
 Result<size_t> pread_all(int fd, char *p, size_t n, i64 off) {

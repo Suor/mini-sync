@@ -9,6 +9,8 @@ pub const LINK: u8 = 3;
 pub const OTHER: u8 = 4;
 /// Бит в `mode`: содержимое сменилось при тех же размере и mtime, верить им нельзя.
 pub const SWAPPED: u16 = 0x8000;
+/// Писали после последней сверки. Не для пира и не для журнала.
+pub const TOUCHED: u16 = 0x4000;
 
 pub struct Fd(pub i32);
 
@@ -112,8 +114,9 @@ pub fn chmodat(dir: i32, name: &CStr, mode: u16) -> Result<()> {
 }
 
 fn times(mtime: i64) -> [libc::timespec; 2] {
-    let omit = libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT };
-    [omit, libc::timespec { tv_sec: mtime.div_euclid(1_000_000_000), tv_nsec: mtime.rem_euclid(1_000_000_000) }]
+    // Оба времени сразу: смену одного mtime ядро выдаёт за запись в файл.
+    let now = libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW };
+    [now, libc::timespec { tv_sec: mtime.div_euclid(1_000_000_000), tv_nsec: mtime.rem_euclid(1_000_000_000) }]
 }
 
 pub fn utimeat(dir: i32, name: &CStr, mtime: i64) -> Result<()> {

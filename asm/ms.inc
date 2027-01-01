@@ -298,7 +298,7 @@ RESOLVE_BENEATH equ 8
 RENAME_NOREPLACE equ 1
 RENAME_EXCHANGE equ 2
 SYNC_FILE_RANGE_WRITE equ 2
-UTIME_OMIT equ 0x3ffffffe
+UTIME_NOW equ 0x3fffffff
 LOCK_EX equ 2
 LOCK_NB equ 4
 
@@ -465,6 +465,8 @@ K_LINK equ 3
 K_OTHER equ 4
 ; Бит в mode: содержимое сменилось при тех же размере и mtime, верить им нельзя.
 SWAPPED equ 0x8000
+; Писали после последней сверки. Не для пира и не для журнала.
+TOUCHED equ 0x4000
 
 ; Заполнение после kind — всегда нули: сравнивают по восемь байт.
 struc Meta

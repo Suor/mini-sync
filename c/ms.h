@@ -35,6 +35,8 @@ enum { E_CHANGED = -1001, E_STOPPED = -1002, E_PEER = -1003, E_WAIT = -1004, E_N
 enum { K_FILE = 1, K_DIR, K_LINK, K_OTHER };
 // Бит в mode: содержимое сменилось при тех же размере и mtime, верить им нельзя.
 #define SWAPPED 0x8000
+// Писали после последней сверки. Не для пира и не для журнала.
+#define TOUCHED 0x4000
 typedef struct {
     u64 size;
     i64 mtime;

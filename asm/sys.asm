@@ -515,7 +515,8 @@ proc set_mtime
     frame
     mov r8, rdx
     mov qword [%$times], 0
-    mov qword [%$times + 8], UTIME_OMIT
+    ; Оба времени сразу: смену одного mtime ядро выдаёт за запись в файл.
+    mov qword [%$times + 8], UTIME_NOW
     mov rax, r8
     mov ecx, SECOND
     call floor_div

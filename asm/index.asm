@@ -414,7 +414,7 @@ meta_of:
     mov [rsi + Meta.mtime], rax
     mov [rsi + Meta.mode], rax  ; вместе с kind и заполнением
     mov ax, [rdi + Entry.mode]
-    and eax, 0xffff & ~SWAPPED
+    and eax, 0xffff & ~(SWAPPED | TOUCHED)
     mov [rsi + Meta.mode], ax
     mov al, [rdi + Entry.kind]
     mov [rsi + Meta.kind], al
@@ -447,7 +447,9 @@ proc encode, rbx, r12, r13
     invoke put16, rbx, rax
     invoke put8, rbx, byte [r12 + Entry.state]
     invoke put8, rbx, byte [r12 + Entry.kind]
-    invoke put16, rbx, word [r12 + Entry.mode]
+    movzx eax, word [r12 + Entry.mode]
+    and eax, ~TOUCHED
+    invoke put16, rbx, rax
     invoke meta_of, r12, &%$m
     invoke put64, rbx, [%$m + Meta.size]
     invoke put64, rbx, [%$m + Meta.mtime]

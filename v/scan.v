@@ -188,15 +188,19 @@ fn (mut a App) observe(id u32, m Meta, dir int, name string) {
 		if fresh {
 			was.ino = m.ino
 		}
-		if was == m && a.x.target_of(id) == target {
+		// Время ядро меняет раньше данных: прочитанное между ними — ещё старое.
+		if e.mode & touched == 0 && was == m && a.x.target_of(id) == target {
 			if fresh {
 				e.ino = m.ino
 				a.log(id)
 			}
 			return
 		}
-		other = m.kind == .file && was.size == m.size && was.mtime == m.mtime
-			&& (was.ino != m.ino || e.mode & swapped != 0)
+		// Время вернули назад: под ним у пира ещё прежнее содержимое.
+		back := m.mtime < was.mtime
+		same := was.size == m.size && was.mtime == m.mtime
+		other = m.kind == .file
+			&& (back || (same && (was.ino != m.ino || e.mode & (swapped | touched) != 0)))
 		if e.kind == .dir && m.kind != .dir {
 			a.bury_children(id)
 			a.unwatch(id)
@@ -513,6 +517,9 @@ fn (mut a App) on_event(wd u32, mask u32, name string) {
 		}
 		if !isdir && a.x.at(known).state == .live {
 			a.mark_dirty(known)
+			if mask & in_modify != 0 {
+				a.x.at(known).mode |= touched
+			}
 			if closed || mask & in_moved_to != 0 {
 				a.hurry(known)
 			}

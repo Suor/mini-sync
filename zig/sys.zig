@@ -248,6 +248,8 @@ pub fn monoMs() i64 {
 pub const Kind = enum(u8) { none, file, dir, link, other, _ };
 /// Бит в mode: содержимое сменилось при тех же размере и mtime, верить им нельзя.
 pub const swapped = 0x8000;
+/// Писали после последней сверки. Не для пира и не для журнала.
+pub const touched = 0x4000;
 pub const Meta = struct {
     size: u64 = 0,
     mtime: i64 = 0,
@@ -334,7 +336,8 @@ pub fn metaOf(fd: Fd) Errno!Meta {
 }
 
 fn setTime(dir: Fd, name: ?[*:0]const u8, t: i64, flags: u32) Errno!void {
-    const times: [2]linux.timespec = .{ linux.UTIME.OMIT, .{ .sec = @divFloor(t, second), .nsec = @mod(t, second) } };
+    // Оба времени сразу: смену одного mtime ядро выдаёт за запись в файл.
+    const times: [2]linux.timespec = .{ linux.UTIME.NOW, .{ .sec = @divFloor(t, second), .nsec = @mod(t, second) } };
     _ = try check(linux.utimensat(dir, name, &times, flags));
 }
 pub fn setTimeAt(dir: Fd, name: [*:0]const u8, t: i64) Errno!void {

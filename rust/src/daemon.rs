@@ -2,7 +2,7 @@
 use crate::config::{self, Config};
 use crate::index::*;
 use crate::rules::{Gate, Rules};
-use crate::sys::{self, DIR, FILE, Fd, LINK, Meta, OTHER, SWAPPED, c, is};
+use crate::sys::{self, DIR, FILE, Fd, LINK, Meta, OTHER, SWAPPED, TOUCHED, c, is};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result, Write};
@@ -451,14 +451,18 @@ impl Daemon {
         if e.state == LIVE {
             let was = self.ix.meta(id);
             let new = was.ino == 0 && m.ino != 0;
-            if (Meta { ino: if new { m.ino } else { was.ino }, ..was }) == m && self.ix.target(id) == target {
+            // Время ядро меняет раньше данных: прочитанное между ними — ещё старое.
+            if e.mode & TOUCHED == 0 && (Meta { ino: if new { m.ino } else { was.ino }, ..was }) == m && self.ix.target(id) == target {
                 if new {
                     self.ix.e[id as usize].ino = m.ino;
                     self.journal.entry(&self.ix, id);
                 }
                 return;
             }
-            if m.kind == FILE && (was.size, was.mtime) == (m.size, m.mtime) && (was.ino != m.ino || e.mode & SWAPPED != 0) {
+            // Время вернули назад: под ним у пира ещё прежнее содержимое.
+            let back = m.mtime < was.mtime;
+            let same = (was.size, was.mtime) == (m.size, m.mtime);
+            if m.kind == FILE && (back || same && (was.ino != m.ino || e.mode & (SWAPPED | TOUCHED) != 0)) {
                 m.mode |= SWAPPED;
             }
             if e.kind == DIR && m.kind != DIR {
@@ -734,6 +738,9 @@ impl Daemon {
             }
             if !is_dir && self.ix.e[c as usize].state == LIVE {
                 self.mark(c);
+                if mask & libc::IN_MODIFY != 0 {
+                    self.ix.e[c as usize].mode |= TOUCHED;
+                }
                 if closed || mask & libc::IN_MOVED_TO != 0 {
                     self.hurry(c);
                 }

@@ -311,6 +311,9 @@ proc observe, rbx, r12, r13, r14, r15
     test rax, rax
     setnz r15b
 .compare:
+    ; Время ядро меняет раньше данных: прочитанное между ними — ещё старое.
+    test word [rbx + Entry.mode], TOUCHED
+    jnz .changed
     invoke same_meta, &%$was, r13
     jne .changed
     invoke same_target, rbx, &%$target, r14
@@ -326,16 +329,18 @@ proc observe, rbx, r12, r13, r14, r15
 .changed:
     cmp byte [r13 + Meta.kind], K_FILE
     jne .children
-    mov rax, [r13 + Meta.size]
-    cmp rax, [%$was + Meta.size]
-    jne .children
+    ; Время вернули назад: под ним у пира ещё прежнее содержимое.
     mov rax, [r13 + Meta.mtime]
     cmp rax, [%$was + Meta.mtime]
+    jl .swapped
+    jne .children
+    mov rax, [r13 + Meta.size]
+    cmp rax, [%$was + Meta.size]
     jne .children
     mov rax, [r13 + Meta.ino]
     cmp rax, [%$was + Meta.ino]
     jne .swapped
-    test word [rbx + Entry.mode], SWAPPED
+    test word [rbx + Entry.mode], SWAPPED | TOUCHED
     jz .children
 .swapped:
     or word [r13 + Meta.mode], SWAPPED
@@ -902,6 +907,11 @@ proc on_event, rbx, r12, r13, r14, r15
     cmp byte [rcx + Entry.state], LIVE
     jne .check
     invoke mark_dirty, r15
+    test r13d, IN_MODIFY
+    jz .settled
+    entry rcx, r15
+    or word [rcx + Entry.mode], TOUCHED
+.settled:
     test r13d, IN_CLOSE_WRITE | IN_MOVED_TO
     jz .done
     invoke hurry, r15

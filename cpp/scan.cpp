@@ -207,6 +207,7 @@ private:
             if (is_dir && ev.mask & IN_MOVED_FROM) unwatch(known);
             if (!is_dir && ix[known].live()) {
                 mark_dirty(known);
+                if (ev.mask & IN_MODIFY) ix[known].mode |= TOUCHED;
                 if (closed || ev.mask & IN_MOVED_TO) hurry(known);
                 return;
             }
@@ -272,14 +273,17 @@ private:
             Meta was = ix.meta(id);
             const bool fresh = !was.ino && m.ino;
             if (fresh) was.ino = m.ino;
-            if (was == m && ix.target(id) == target) {
+            // Время ядро меняет раньше данных: прочитанное между ними — ещё старое.
+            if (!(e.mode & TOUCHED) && was == m && ix.target(id) == target) {
                 if (fresh) {
                     e.ino = m.ino;
                     ix.log(id);
                 }
                 return;
             }
-            if (m.kind == Kind::file && was.size == m.size && was.mtime == m.mtime && (was.ino != m.ino || e.mode & SWAPPED)) m.mode |= SWAPPED;
+            // Время вернули назад: под ним у пира ещё прежнее содержимое.
+            const bool back = m.mtime < was.mtime, same = was.size == m.size && was.mtime == m.mtime;
+            if (m.kind == Kind::file && (back || same && (was.ino != m.ino || e.mode & (SWAPPED | TOUCHED)))) m.mode |= SWAPPED;
             if (e.kind == Kind::dir && m.kind != Kind::dir) {
                 bury_children(id);
                 unwatch(id);

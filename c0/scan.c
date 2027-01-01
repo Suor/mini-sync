@@ -130,14 +130,17 @@ static void observe(u32 id, Meta m, int dir, const char *name) {
         Meta was = meta_of(id);
         bool new = !was.ino && m.ino;
         if (new) was.ino = m.ino;
-        if (same_meta(was, m) && same_target(id, target, n)) {
+        // Время ядро меняет раньше данных: прочитанное между ними — ещё старое.
+        if (!(e->mode & TOUCHED) && same_meta(was, m) && same_target(id, target, n)) {
             if (new) {
                 e->ino = m.ino;
                 log_entry(id);
             }
             return;
         }
-        if (m.kind == K_FILE && was.size == m.size && was.mtime == m.mtime && (was.ino != m.ino || e->mode & SWAPPED)) m.mode |= SWAPPED;
+        // Время вернули назад: под ним у пира ещё прежнее содержимое.
+        bool back = m.mtime < was.mtime, same = was.size == m.size && was.mtime == m.mtime;
+        if (m.kind == K_FILE && (back || same && (was.ino != m.ino || e->mode & (SWAPPED | TOUCHED)))) m.mode |= SWAPPED;
         if (e->kind == K_DIR && m.kind != K_DIR) {
             bury_children(id);
             unwatch(id);
@@ -367,6 +370,7 @@ static void on_event(const struct inotify_event *ev) {
         if (is_dir && ev->mask & IN_MOVED_FROM) unwatch(known);
         if (!is_dir && ents[known].state == LIVE) {
             mark_dirty(known);
+            if (ev->mask & IN_MODIFY) ents[known].mode |= TOUCHED;
             if (closed || ev->mask & IN_MOVED_TO) hurry(known);
             return;
         }

@@ -23,7 +23,7 @@ typedef long ssize_t;
 
 // Этого в заголовках ядра для программ нет.
 enum { AF_UNIX = 1, AF_INET = 2, SOCK_STREAM = 1, SOCK_NONBLOCK = O_NONBLOCK, SOCK_CLOEXEC = O_CLOEXEC, MSG_NOSIGNAL = 0x4000, SIGPIPE = 13 };
-#define UTIME_OMIT ((1l << 30) - 2)
+#define UTIME_NOW ((1l << 30) - 1)
 #ifndef TCP_RTO_MAX_MS
 #define TCP_RTO_MAX_MS 44
 #endif

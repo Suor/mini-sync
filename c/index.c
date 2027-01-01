@@ -121,7 +121,7 @@ void set_entry(u32 id, u8 state, Meta m, const char *target, size_t len) {
 Meta meta_of(u32 id) {
     Entry *e = &ents[id];
     bool link = e->kind == K_LINK && e->state != DEAD;
-    return (Meta){ link ? 0 : e->size, link ? 0 : e->mtime, e->mode & ~SWAPPED, e->kind, e->kind == K_FILE ? e->ino : 0 };
+    return (Meta){ link ? 0 : e->size, link ? 0 : e->mtime, e->mode & ~(SWAPPED | TOUCHED), e->kind, e->kind == K_FILE ? e->ino : 0 };
 }
 
 void encode(Buf *out, u32 id) {
@@ -133,7 +133,7 @@ void encode(Buf *out, u32 id) {
     put16(out, root_of(id));
     put8(out, e->state);
     put8(out, e->kind);
-    put16(out, e->mode);
+    put16(out, e->mode & ~TOUCHED);
     put64(out, m.size);
     put64(out, m.mtime);
     put32(out, e->ver[0]);

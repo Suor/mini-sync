@@ -206,7 +206,7 @@ fn (x &Index) meta_of(id u32) Meta {
 		size:  if link { 0 } else { e.size }
 		mtime: if link { 0 } else { e.mtime }
 		ino:   if e.kind == .file { e.ino } else { 0 }
-		mode:  e.mode & ~swapped
+		mode:  e.mode & ~(swapped | touched)
 		kind:  e.kind
 	}
 }
@@ -222,7 +222,7 @@ fn (x &Index) encode(mut out []u8, id u32) {
 	put16(mut out, u16(x.root_of(id)))
 	out << u8(e.state)
 	out << u8(e.kind)
-	put16(mut out, e.mode)
+	put16(mut out, e.mode & ~touched)
 	put64(mut out, m.size)
 	put64(mut out, u64(m.mtime))
 	put_ver(mut out, e.ver)

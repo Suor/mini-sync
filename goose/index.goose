@@ -150,7 +150,7 @@ fn meta_of(id: u32) -> Meta {
     let e .= ents[id];
     let link = e.kind == LINK && e.state != DEAD;
     return Meta { size: if link { 0 } else { e.size }, mtime: if link { 0 } else { e.mtime },
-                  ino: if e.kind == FILE { e.ino } else { 0 }, mode: e.mode & ~SWAPPED, kind: e.kind };
+                  ino: if e.kind == FILE { e.ino } else { 0 }, mode: e.mode & ~(SWAPPED | TOUCHED), kind: e.kind };
 }
 
 fn encode(out: u8[>..]&, id: u32) {
@@ -159,7 +159,7 @@ fn encode(out: u8[>..]&, id: u32) {
     put16(out, root_of(id) as! u16);
     out.push(e.state);
     out.push(e.kind);
-    put16(out, e.mode);
+    put16(out, e.mode & ~TOUCHED);
     put64(out, m.size);
     put64(out, m.mtime as! u64);
     put32(out, e.ver[0]);

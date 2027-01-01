@@ -135,15 +135,18 @@ fn observe(id: u32, seen: sys.Meta, dir: sys.Fd, name: [:0]const u8) void {
         var was = index.metaOf(id);
         const new = was.ino == 0 and m.ino != 0;
         if (new) was.ino = m.ino;
-        if (was.eql(m) and mem.eql(u8, index.targetOf(id), target)) {
+        // Время ядро меняет раньше данных: прочитанное между ними — ещё старое.
+        if (e.mode & sys.touched == 0 and was.eql(m) and mem.eql(u8, index.targetOf(id), target)) {
             if (new) {
                 e.ino = m.ino;
                 index.logEntry(id);
             }
             return;
         }
-        const same_stamp = m.kind == .file and was.size == m.size and was.mtime == m.mtime;
-        if (same_stamp and (was.ino != m.ino or e.mode & sys.swapped != 0)) m.mode |= sys.swapped;
+        // Время вернули назад: под ним у пира ещё прежнее содержимое.
+        const back = m.mtime < was.mtime;
+        const same = was.size == m.size and was.mtime == m.mtime;
+        if (m.kind == .file and (back or same and (was.ino != m.ino or e.mode & (sys.swapped | sys.touched) != 0))) m.mode |= sys.swapped;
         if (e.kind == .dir and m.kind != .dir) {
             buryChildren(id);
             unwatch(id);
@@ -363,6 +366,7 @@ fn onEvent(ev: *const linux.inotify_event) void {
         if (is_dir and ev.mask & IN.MOVED_FROM != 0) unwatch(known);
         if (!is_dir and at(known).state == .live) {
             markDirty(known);
+            if (ev.mask & IN.MODIFY != 0) at(known).mode |= sys.touched;
             if (closed or ev.mask & IN.MOVED_TO != 0) hurry(known);
             return;
         }
